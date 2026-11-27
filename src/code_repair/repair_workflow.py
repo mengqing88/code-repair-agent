@@ -282,7 +282,6 @@ def llm_propose_patch(
     payload = {
         "task_id": state["task_id"],
         "original_report": state["original_report"],
-        "external_tool_receipts": state.get("external_tool_receipts", []),
         "source": state["source"],
         "code_text": None if source_context else state["code_text"],
         "reproduction": _reproduction_context(state["reproduction"]),
@@ -291,6 +290,7 @@ def llm_propose_patch(
         "case_matches": case_context,
         "case_context_metadata": case_context_metrics,
         "failure_matches": failure_context,
+        "external_tool_receipts": state.get("external_tool_receipts", []),
         "previous_diagnosis": state["diagnosis"],
         "previous_patch_diff": state["patch_diff"],
         "previous_validation": state["validation"],

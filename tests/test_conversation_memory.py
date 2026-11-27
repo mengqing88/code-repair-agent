@@ -125,6 +125,8 @@ def test_summary_serializes_concurrent_messages_and_includes_new_messages(workbe
         second_payload = {"content": "摘要完成后，请帮我修复 Python 代码", "request_id": "6" * 32}
         assert first.post(f"/api/conversations/{cid}/messages", json=second_payload).status_code == 200
         summary_input = json.loads(prompts[1].split("\n", 1)[1])
+        # The changing summary is after the reusable prefix and first message.
+        assert prompts[1].startswith(prompts[0].split("], \"previous_summary\"", 1)[0])
         assert summary_input["previous_summary"] == "摘要1"
         assert summary_input["recent_messages"] == [
             {"role": "user", "content": "修复首个问题"},

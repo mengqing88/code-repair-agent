@@ -1,6 +1,7 @@
 """使用模拟客户端检查模型调用；这些测试不会访问真实服务或使用本地密钥。"""
 
 # tempfile：创建临时配置目录；unittest：提供测试类和断言。
+import json
 import tempfile
 import unittest
 # Path：操作临时配置文件；SimpleNamespace：创建具有指定属性的简单响应对象。
@@ -16,8 +17,9 @@ from openai import APIStatusError, APITimeoutError
 
 # ask_model：被测试的模型调用函数；ask_model_with_usage：带用量统计的调用函数；embed_text：向量调用函数。
 from code_repair.llm_client import ask_model, ask_model_with_tools, ask_model_with_usage, embed_text, embed_texts
-from code_repair.resilience import execution_scope, Fault
+from code_repair.resilience import execution_scope, Fault, output_schema
 from code_repair.input_protection import MODEL_BOUNDARY
+from evaluation.prompt_cache_report import summarize_trace
 
 
 # patch.dict(目标字典路径, 替换内容, clear=True) 创建临时替换上下文；clear=True 先清空字典。
@@ -121,7 +123,7 @@ class ModelClientTests(unittest.TestCase):
             result = ask_model_with_tools("读取目标源码", [tool], self.env_path)
 
             client.responses.create.assert_called_once_with(
-                model="test-model", input="读取目标源码", tools=[tool],
+                model="test-model", input=[{"role": "user", "content": "读取目标源码"}], tools=[tool],
                 max_output_tokens=40960, store=False,
                 instructions=MODEL_BOUNDARY + "\n",
             )
@@ -130,6 +132,75 @@ class ModelClientTests(unittest.TestCase):
             self.assertEqual(result.tool_calls[0].arguments, '{"path":"src/target.py"}')
             self.assertEqual(result.total_tokens, 120)
             self.assertEqual(result.cost_yuan, 0.06)
+
+    def test_tool_rounds_share_prefix_and_record_cache_adjusted_usage(self) -> None:
+        with self.env_path.open("a", encoding="utf-8") as settings:
+            settings.write("CHAT_PRICE_PER_1K_TOKENS=0.5\nCHAT_CACHED_INPUT_PRICE_PER_1K_TOKENS=0.1\n")
+        tools = [{"type": "function", "name": "read_code"}]
+        call = {"type": "function_call", "call_id": "call-1", "name": "read_code", "arguments": "{}"}
+        schema = {"name": "Proposal", "schema": {"type": "object", "properties": {}}}
+        trace_path = self.env_path.parent / "trace.jsonl"
+        with patch("code_repair.llm_client.OpenAI") as factory:
+            create = factory.return_value.__enter__.return_value.responses.create
+            create.side_effect = [
+                SimpleNamespace(status="completed", output=[call], output_text="",
+                                usage=SimpleNamespace(input_tokens=100, output_tokens=20, total_tokens=120,
+                                                      input_tokens_details=SimpleNamespace(cached_tokens=0))),
+                SimpleNamespace(status="incomplete", output_text="",
+                                usage=SimpleNamespace(input_tokens=200, output_tokens=20, total_tokens=220,
+                                                      input_tokens_details=SimpleNamespace(cached_tokens=100))),
+            ]
+            with execution_scope(10, trace_path=trace_path) as context, output_schema(schema):
+                first = ask_model_with_tools("原始任务", tools, self.env_path)
+                with self.assertRaises(Fault):
+                    ask_model_with_tools([{"role": "user", "content": "原始任务"}, *first.output_items,
+                                          {"type": "function_call_output", "call_id": "call-1", "output": "tool result"}],
+                                         tools, self.env_path)
+                self.assertEqual(context.tokens, 340)
+                self.assertAlmostEqual(context.cost, 0.13)
+            first_request, second_request = [entry.kwargs for entry in create.call_args_list]
+            for field in ("instructions", "tools", "text"):
+                self.assertEqual(first_request[field], second_request[field])
+            self.assertEqual(first_request["input"], second_request["input"][:1])
+        events = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines()]
+        responses = [event["details"] for event in events if event["operation"] == "model.response"]
+        self.assertEqual([item["cached_input_tokens"] for item in responses], [0, 100])
+        self.assertAlmostEqual(responses[-1]["estimated_cost_yuan"], 0.07)
+        self.assertAlmostEqual(responses[-1]["uncached_estimated_cost_yuan"], 0.11)
+        report = summarize_trace(trace_path)
+        self.assertEqual(report["cache_hit_rate"], 1 / 3)
+        self.assertAlmostEqual(report["estimated_model_cost_yuan"], 0.13)
+
+    def test_cache_details_distinguish_missing_invalid_and_reported_zero(self) -> None:
+        trace_path = self.env_path.parent / "trace.jsonl"
+        usages = [
+            SimpleNamespace(input_tokens=100, output_tokens=20),
+            SimpleNamespace(input_tokens=100, output_tokens=20, input_tokens_details={"cached_tokens": 101}),
+            SimpleNamespace(input_tokens=100, output_tokens=20, input_tokens_details={"cached_tokens": 0}),
+            SimpleNamespace(input_tokens=100, output_tokens=20, prompt_cache_hit_tokens=40),
+        ]
+        with patch("code_repair.llm_client.OpenAI") as factory:
+            create = factory.return_value.__enter__.return_value.responses.create
+            create.side_effect = [SimpleNamespace(status="completed", output_text="OK", usage=usage) for usage in usages]
+            with execution_scope(10, trace_path=trace_path):
+                for _ in usages:
+                    ask_model_with_usage("test", self.env_path)
+        events = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([event["details"]["cached_input_tokens"] for event in events
+                          if event["operation"] == "model.response"], [None, None, 0, 40])
+        report = summarize_trace(trace_path)
+        self.assertIsNone(report["cache_hit_rate"])
+        self.assertEqual(report["cache_hit_rate_for_reported_usage"], 0.2)
+        self.assertIsNone(report["estimated_model_cost_yuan"])
+
+    def test_cost_preflight_does_not_assume_cached_input(self) -> None:
+        with self.env_path.open("a", encoding="utf-8") as settings:
+            settings.write("CHAT_PRICE_PER_1K_TOKENS=0.5\nCHAT_CACHED_INPUT_PRICE_PER_1K_TOKENS=0\n")
+        with patch("code_repair.llm_client.OpenAI") as factory, execution_scope(10, max_cost=0.10):
+            with self.assertRaises(Fault) as caught:
+                ask_model_with_usage("test", self.env_path)
+            self.assertEqual(caught.exception.code, "cost_budget_exceeded")
+            factory.return_value.__enter__.return_value.responses.create.assert_not_called()
 
     def test_rejected_tool_responses_still_charge_usage_and_clear_pending_call(self) -> None:
         self.env_path.write_text(

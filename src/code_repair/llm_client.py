@@ -161,11 +161,6 @@ def check_embedding_budget(request, rate):
         "remaining_tokens": None if context.max_tokens is None else max(0, context.max_tokens - context.tokens)})
 
 
-def _response_evidence(response):
-    trace("model.response", "observed", details={name: getattr(response, name, None)
-          for name in ("id", "model", "system_fingerprint", "status")})
-
-
 @dataclass(frozen=True)
 class ModelToolCall:
     """Responses API 返回的一次函数工具调用。"""
@@ -220,17 +215,18 @@ def _read_optional_rate(settings: dict[str, str | None], name: str) -> float | N
     return rate
 
 
+def _reported_tokens(usage: object, name: str) -> int | None:
+    value = usage.get(name) if isinstance(usage, Mapping) else getattr(usage, name, None)
+    return value if type(value) is int and value >= 0 else None
+
+
 def _usage_value(usage: object, name: str) -> int:
-    """读取 SDK usage 对象中的非负整数；服务端未返回时按 0 处理。"""
-    # getattr() 读取对象属性；没有 usage 或没有字段时返回 None，不让统计逻辑影响文本解析。
-    value = getattr(usage, name, None)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return 0
-    return value
+    return _reported_tokens(usage, name) or 0
 
 
 def _estimate_cost_yuan(
     settings: dict[str, str | None], input_tokens: int, output_tokens: int,
+    *, cached_tokens: int = 0,
 ) -> float | None:
     """按每千 Token 价格估算费用；没有任何价格配置时返回 None。"""
     # input_rate、output_rate：分别读取输入和输出 Token 的人民币价格；单位都是元/千 Token。
@@ -238,13 +234,73 @@ def _estimate_cost_yuan(
     output_rate = _read_optional_rate(settings, "CHAT_OUTPUT_PRICE_PER_1K_TOKENS")
     # total_rate：兼容只配置一个总 Token 价格的简化场景。
     total_rate = _read_optional_rate(settings, "CHAT_PRICE_PER_1K_TOKENS")
-    if input_rate is None and output_rate is None and total_rate is None:
-        return None
+    cached_rate = _read_optional_rate(settings, "CHAT_CACHED_INPUT_PRICE_PER_1K_TOKENS")
     if total_rate is not None:
-        return (input_tokens + output_tokens) / 1000 * total_rate
+        input_rate = output_rate = total_rate
+    if cached_rate is not None and (input_rate is None or cached_rate > input_rate):
+        raise ValueError("缓存输入价格需要已配置的普通输入价格，且不能高于普通输入价格")
+    if input_rate is None and output_rate is None:
+        return None
     if (input_tokens and input_rate is None) or (output_tokens and output_rate is None):
         return None
+    if cached_rate is not None and cached_tokens:
+        return ((input_tokens - cached_tokens) * (input_rate or 0.0)
+                + cached_tokens * cached_rate + output_tokens * (output_rate or 0.0)) / 1000
+    if total_rate is not None:
+        return (input_tokens + output_tokens) / 1000 * total_rate
     return input_tokens / 1000 * (input_rate or 0.0) + output_tokens / 1000 * (output_rate or 0.0)
+
+
+def _response_usage(response, settings):
+    """Account for every observed Responses reply before interpreting its content."""
+    usage = getattr(response, "usage", None)
+    reported_input = _reported_tokens(usage, "input_tokens")
+    reported_output = _reported_tokens(usage, "output_tokens")
+    input_tokens = reported_input or 0
+    output_tokens = reported_output or 0
+    total_tokens = _usage_value(usage, "total_tokens") or input_tokens + output_tokens
+    details = usage.get("input_tokens_details") if isinstance(usage, Mapping) else getattr(usage, "input_tokens_details", None)
+    cached_tokens = _reported_tokens(details, "cached_tokens")
+    if cached_tokens is None:
+        cached_tokens = _reported_tokens(usage, "prompt_cache_hit_tokens")
+    if reported_input is None or (cached_tokens is not None and cached_tokens > input_tokens):
+        cached_tokens = None
+
+    uncached_cost = _estimate_cost_yuan(settings, input_tokens, output_tokens)
+    cost = (_estimate_cost_yuan(settings, input_tokens, output_tokens, cached_tokens=cached_tokens)
+            if cached_tokens else uncached_cost)
+    charge_usage(total_tokens, cost)
+    usage_complete = (
+        reported_input is not None and reported_output is not None
+        and total_tokens == input_tokens + output_tokens
+    )
+    trace("model.response", "observed", details={
+        **{name: getattr(response, name, None) for name in ("id", "model", "system_fingerprint", "status")},
+        "input_tokens": reported_input,
+        "output_tokens": reported_output,
+        "cached_input_tokens": cached_tokens,
+        "uncached_estimated_cost_yuan": uncached_cost if usage_complete else None,
+        "estimated_cost_yuan": cost if usage_complete else None,
+        "cache_price_configured": bool(_read_setting(settings, "CHAT_CACHED_INPUT_PRICE_PER_1K_TOKENS")),
+    })
+    return input_tokens, output_tokens, total_tokens, cost
+
+
+def _response_request(model, model_input, settings, *, tools=None):
+    options = memory_instructions()
+    schema = schema_context()
+    structured = (setting("CHAT_STRUCTURED_OUTPUT", settings) or "true").lower()
+    if schema and structured != "false":
+        options["text"] = {"format": {"type": "json_schema", "name": schema["name"],
+            "schema": schema["schema"], "strict": True}}
+    request = dict(model=model, **model_options(options, settings=settings), store=False,
+                   max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS)
+    if tools is not None:
+        request["tools"] = protect_input(list(tools), settings=settings, schema=True)
+        if isinstance(model_input, str):
+            model_input = [{"role": "user", "content": model_input}]
+    request["input"] = protect_input(model_input, settings=settings)
+    return request
 
 
 def _chat_configuration(env_path: Path | None) -> tuple[dict[str, str | None], str, str, str]:
@@ -312,26 +368,12 @@ def _ask_model_with_tools(model_input, tools, env_path=None):
 
     settings, api_key, base_url, model = _chat_configuration(env_path)
     _estimate_cost_yuan(settings, 0, 0)
+    request = _response_request(model, model_input, settings, tools=tools)
     context_recovery = {"forced": False}
 
     def send(timeout: float):
         """发送一轮工具调用请求，并沿用普通模型调用的结构化输出设置。"""
         with OpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0) as client:
-            options: dict[str, object] = memory_instructions()
-            schema = schema_context()
-            structured = (setting("CHAT_STRUCTURED_OUTPUT", settings) or "true").lower()
-            if schema and structured != "false":
-                options["text"] = {
-                    "format": {
-                        "type": "json_schema",
-                        "name": schema["name"],
-                        "schema": schema["schema"],
-                        "strict": True,
-                    }
-                }
-            request = dict(model=model, input=protect_input(model_input, settings=settings),
-                           tools=protect_input(list(tools), settings=settings, schema=True),
-                           max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS, store=False, **model_options(options, settings=settings))
             return _send_context_request(client, request, settings, context_recovery, timeout=timeout)
 
     response = call_with_retry(
@@ -343,14 +385,7 @@ def _ask_model_with_tools(model_input, tools, env_path=None):
         endpoint=base_url,
     )
 
-    _response_evidence(response)
-    # A rejected/incomplete response can still be billable. Persist observed usage before parsing it.
-    usage = getattr(response, "usage", None)
-    input_tokens = _usage_value(usage, "input_tokens")
-    output_tokens = _usage_value(usage, "output_tokens")
-    total_tokens = _usage_value(usage, "total_tokens") or input_tokens + output_tokens
-    cost = _estimate_cost_yuan(settings, input_tokens, output_tokens)
-    charge_usage(total_tokens, cost)
+    input_tokens, output_tokens, total_tokens, cost = _response_usage(response, settings)
     if response.status != "completed":
         raise Fault("model_incomplete", "模型未完成本轮回复，请检查服务状态或输出长度限制", category="protocol")
     output_items = tuple(_response_item_dict(item) for item in getattr(response, "output", ()))
@@ -377,6 +412,8 @@ def _ask_model_with_tools(model_input, tools, env_path=None):
         tool_calls=tuple(tool_calls),
         output_items=output_items,
     )
+
+
 def _service_fault(error, label):
     if isinstance(error, APITimeoutError):
         return Fault("upstream_timeout", f"{label}请求超时", category="transient", retryable=True,
@@ -412,29 +449,15 @@ def _ask_model_with_usage(prompt, env_path=None):
     settings, api_key, base_url, model = _chat_configuration(env_path)
 
     _estimate_cost_yuan(settings, 0, 0)  # Reject invalid pricing before sending a billable request.
+    request = _response_request(model, prompt, settings)
     context_recovery = {"forced": False}
     def send(timeout):
         with OpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0) as client:
-            options = memory_instructions()
-            schema = schema_context()
-            structured = (setting("CHAT_STRUCTURED_OUTPUT", settings) or "true").lower()
-            if schema and structured != "false":
-                options["text"] = {"format": {"type": "json_schema", "name": schema["name"],
-                    "schema": schema["schema"], "strict": True}}
-            request = dict(model=model, input=protect_input(prompt, settings=settings), max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
-                           store=False, **model_options(options, settings=settings))
             return _send_context_request(client, request, settings, context_recovery, timeout=timeout)
 
     response = call_with_retry("model.responses", send, classify=lambda e: _service_fault(e, "模型"),
                                replay_safe=True, parameters={"model": model, "prompt": prompt}, endpoint=base_url)
-    _response_evidence(response)
-    # usage：Responses API 返回的 Token 统计对象；旧服务或测试响应没有该字段时使用空对象。
-    usage = getattr(response, "usage", None)
-    input_tokens = _usage_value(usage, "input_tokens")
-    output_tokens = _usage_value(usage, "output_tokens")
-    total_tokens = _usage_value(usage, "total_tokens") or input_tokens + output_tokens
-    cost = _estimate_cost_yuan(settings, input_tokens, output_tokens)
-    charge_usage(total_tokens, cost)
+    input_tokens, output_tokens, total_tokens, cost = _response_usage(response, settings)
     if response.status != "completed":
         raise Fault("model_incomplete", "模型未完成回复，请检查服务状态或输出长度限制", category="protocol")
     text = response.output_text
