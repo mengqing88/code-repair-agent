@@ -1,5 +1,6 @@
 """Per-account conversations and user-reviewed memory candidates."""
 import json
+import re
 from threading import Lock
 import time
 from typing import Literal
@@ -11,7 +12,17 @@ from pydantic import BaseModel, ConfigDict, Field
 from code_repair.diagnostics import redact
 from code_repair.llm_client import ask_model_with_usage
 from code_repair.model_contracts import generate_object
-from code_repair.business_scope import require_software_request
+from code_repair.business_scope import assess_software_request, require_software_request
+
+
+_FOLLOW_UP = re.compile(
+    r"(?:能(?:否|不能)?(?:给(?:我)?|举)(?:个|一个)?(?:具体的)?例子(?:吗)?|"
+    r"举个例子|能(?:否|不能)?详细(?:讲|说|解释)(?:一下|一点)?(?:吗)?|"
+    r"继续(?:讲|说|解释)?|为什么|(?:这|那)(?:个)?是什么意思|"
+    r"(?:can|could) you (?:give (?:me )?an example|explain (?:that|more)|elaborate)|"
+    r"why|what does (?:this|that) mean|please continue)[。？！.!?]*",
+    re.IGNORECASE,
+)
 
 
 class ChatInput(BaseModel):
@@ -92,10 +103,16 @@ class Conversations:
             pending = db.execute("SELECT request_id FROM chat_messages WHERE conversation_id=? AND role='user' AND status != 'completed'", (identifier,)).fetchone()
             if pending and pending[0] != value.request_id:
                 raise HTTPException(409, "请先重试上一条未完成的消息")
-            # Check scope after idempotency/conflict checks but before persisting a
-            # new message or invoking the model. Retries retain their old behavior.
-            require_software_request(content)
             if not old:
+                decision = assess_software_request(content)
+                if not decision.allowed:
+                    recent = db.execute(
+                        "SELECT role,content,status FROM chat_messages WHERE conversation_id=? "
+                        "ORDER BY rowid DESC LIMIT 11", (identifier,),
+                    ) if _FOLLOW_UP.fullmatch(content) else ()
+                    if not any(row["role"] == "user" and row["status"] == "completed"
+                               and assess_software_request(row["content"]).allowed for row in recent):
+                        require_software_request(content)
                 db.execute("INSERT INTO chat_messages VALUES (?,?,?,?,?,?,?)", (uuid4().hex, identifier, "user", content, value.request_id, time.time(), "pending"))
                 db.execute("UPDATE conversations SET title=?,updated_at=? WHERE id=?", (content[:40] if conversation["title"] == "新对话" else conversation["title"], time.time(), identifier))
             history = [dict(row) for row in db.execute("SELECT role,content FROM chat_messages WHERE conversation_id=? ORDER BY rowid DESC LIMIT 12", (identifier,))][::-1]

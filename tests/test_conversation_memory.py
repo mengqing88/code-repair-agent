@@ -89,6 +89,30 @@ def test_out_of_scope_chat_is_rejected_before_model_call(workbench, monkeypatch)
         assert client.get(f"/api/conversations/{cid}").json()["messages"] == []
 
 
+def test_follow_up_requires_a_recent_software_topic_in_the_same_conversation(workbench, monkeypatch):
+    app, _ = workbench
+    prompts = reply(monkeypatch)
+    with client_for(app) as client:
+        register(client, "alice")
+        main = client.post("/api/conversations").json()["id"]
+        other = client.post("/api/conversations").json()["id"]
+
+        def send(conversation_id, content, request_number):
+            return client.post(f"/api/conversations/{conversation_id}/messages",
+                               json={"content": content, "request_id": f"{request_number:032x}"})
+
+        assert send(main, "请帮我调试这个 Python 函数", 1).status_code == 200
+        assert send(other, "能给个例子吗？", 2).status_code == 403
+        assert send(main, "能给个例子吗？", 2).status_code == 200
+        assert send(main, "Can you give an example?", 3).status_code == 200
+        assert send(main, "帮我写一封给客户的道歉邮件", 4).status_code == 403
+    assert len(prompts) == 3
+    messages = json.loads(prompts[1].split("\n", 1)[1])["recent_messages"]
+    assert [item["content"] for item in messages if item["role"] == "user"] == [
+        "请帮我调试这个 Python 函数", "能给个例子吗？",
+    ]
+
+
 def test_summary_serializes_concurrent_messages_and_includes_new_messages(workbench, monkeypatch):
     app, _ = workbench
     entered = Event()

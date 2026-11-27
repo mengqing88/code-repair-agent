@@ -315,13 +315,13 @@ def trace_workflow_end(state, *, reason=None, path=None, run_id=None):
         ctx.workflow_ended = True
 
 
-def charge_usage(tokens, cost):
+def charge_usage(tokens, cost, *, usage_complete=True):
     ctx = current()
     if ctx:
         ctx.tokens += tokens
         ctx.cost += cost or 0
         ctx.cost_known = ctx.cost_known and cost is not None and tokens > 0
-        ctx.usage_known = ctx.usage_known and tokens > 0
+        ctx.usage_known = ctx.usage_known and usage_complete and tokens > 0
         if ctx.on_request and ctx.active_request:
             ctx.on_request("charged", ctx.active_request, None)
             ctx.active_request = None

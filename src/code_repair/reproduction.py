@@ -24,7 +24,10 @@ from code_repair.model_contracts import (generate_object, ReproductionPlan, Fixe
 from code_repair.docker_executor import BindMount, get_execution_backend, run_execution
 from code_repair.resilience import Fault, error_info, run_process, trace
 from code_repair.language_support import default_code_filename, detect_language, is_code_path, normalize_language
-from code_repair.source_context import compress_source_context
+from code_repair.source_context import SOURCE_SUMMARY_THRESHOLD_CHARS, compress_source_context
+
+
+MAX_REPRODUCTION_SOURCE_CHARS = 1_000_000
 
 
 def fenced(text: str, language: str = "text") -> str:
@@ -98,8 +101,8 @@ def required_text(data: dict[str, object], name: str) -> str:
     return value
 
 
-def prepare_source(source: dict[str, object], code_text: str | None, destination: Path) -> dict[str, str]:
-    """把 source 对应的源码复制到 destination；code_text 用于粘贴模式，返回供模型分析的文件内容。"""
+def _copy_source(source: dict[str, object], code_text: str | None, destination: Path) -> None:
+    """Create the complete, disposable baseline used to execute the reproduction."""
     # Path.mkdir(parents=True) 创建目录，并自动创建缺少的父目录；返回 None。
     # exist_ok 默认是 False，目标目录已存在时会报错，避免复用其他任务的源码目录。
     destination.mkdir(parents=True)
@@ -155,36 +158,54 @@ def prepare_source(source: dict[str, object], code_text: str | None, destination
         if source_type in ("python_file", "code_file"):
             source["analysis_paths"] = sorted(set(source.get("analysis_paths", [])) | {filename})
 
-    # files：提供给模型的相对路径与文本内容映射；只读取源码及运行依赖配置。
-    files = {}
-    # total：已读取的字符总数，防止无界地把整个大型仓库发送给模型。
-    total = 0
-    # Path.rglob("*") 递归查找子目录里的所有匹配路径，逐个产生 Path 对象，包括文件和目录。
-    # sorted() 将这些路径按顺序组成新列表；path 是当前路径，固定顺序便于比较多次分析结果。
+
+def prepare_source(
+    source: dict[str, object], code_text: str | None, destination: Path, *,
+    query: str = "", omitted_paths: list[str] | None = None,
+) -> dict[str, str]:
+    """Copy the complete baseline and read a bounded view for reproduction planning."""
+    _copy_source(source, code_text, destination)
+    candidates = []
+    analysis_paths = set(source.get("analysis_paths", []))
     for path in sorted(destination.rglob("*")):
-        # relative：Path.relative_to(destination) 返回相对于副本根目录的路径；目录不是其前缀时会报错。
-        # relative.parts 是各级目录和文件名组成的元组属性，例如 ("src", "example.py")。
         relative = path.relative_to(destination)
         if sensitive_path(relative):
             continue
-        # part：从 relative.parts 依次取出的路径片段；括号里是逐项产生 True/False 的生成器表达式。
-        # any() 在任意一项为 True 时返回 True；这里用于跳过含指定目录名的路径。
         if any(part in (".git", ".venv", "venv", "__pycache__", ".idea", "work") for part in relative.parts):
             continue
-        # Path.is_file() 判断是否为普通文件；只把已识别代码/运行配置和显式指定文件交给模型。
-        analysis_paths = source.get("analysis_paths", [])
-        if not path.is_file() or (not is_code_path(path) and relative.as_posix() not in analysis_paths):
-            continue
-        # content：read_text() 读取源码或配置全文，按 UTF-8-SIG 解码成字符串，不执行其中代码。
-        content = path.read_text(encoding="utf-8-sig")
-        # len(content) 返回文本字符数；+= 将本次长度累加到 total 中。
-        total += len(content)
-        if total > 1_000_000:
-            raise ValueError("源码超过 1,000,000 字符的收集上限，请缩小分析范围")
-        # Path.as_posix() 返回用 / 分隔的路径字符串，即使在 Windows 上也如此；这里用它作字典键。
-        files[relative.as_posix()] = protect_input(content)
-    if not files:
+        if path.is_file() and (relative.as_posix() in analysis_paths or is_code_path(path)):
+            candidates.append(relative)
+    if not candidates:
         raise ValueError("未找到可分析的代码文件，请提供相关源码")
+
+    remaining = MAX_REPRODUCTION_SOURCE_CHARS
+    large_project = sum((destination / path).stat().st_size for path in candidates) > remaining
+    if large_project:
+        query = query.casefold()
+        identifiers = set(re.findall(r"[\w-]+", query, flags=re.ASCII))
+        candidates.sort(key=lambda path: (
+            path.as_posix() not in analysis_paths,
+            path.name.casefold() not in query and path.stem.casefold() not in identifiers,
+        ))
+    files = {}
+    for relative in candidates:
+        name = relative.as_posix()
+        limit = min(remaining, SOURCE_SUMMARY_THRESHOLD_CHARS) if large_project else remaining
+        if not limit:
+            if omitted_paths is not None:
+                omitted_paths.append(name)
+            continue
+        with (destination / relative).open(encoding="utf-8-sig") as stream:
+            content = stream.read(limit + 1)
+        remaining -= min(limit, len(content))
+        if len(content) > limit:
+            if omitted_paths is not None:
+                omitted_paths.append(name)
+            head, newline, _ = content[:limit].rpartition("\n")
+            content = head + newline
+            if not content:
+                continue
+        files[name] = protect_input(content)
     return files
 
 
@@ -361,15 +382,19 @@ def reproduce(
         save_document(record, latest, task_dir)
         # source_dir：只供本次任务运行的源码副本目录；files：可供模型分析的相对路径与文本。
         source_dir = task_dir / "source"
-        # prepare_source() 创建源码副本，返回“相对文件名 -> 文件正文”的字典，不修改原始源码。
-        files = prepare_source(source, code_text, source_dir)
+        query = error_report + "\n" + "\n".join(clarifications)
+        omitted_paths: list[str] = []
+        files = prepare_source(source, code_text, source_dir, query=query, omitted_paths=omitted_paths)
         source_context = None
         model_files = files
-        if sum(len(content) for content in files.values()) > 100_000:
+        if omitted_paths or sum(len(content) for content in files.values()) > 100_000:
             source_context, _ = compress_source_context(
                 [{"path": path, "content": content} for path, content in files.items()],
-                error_report + "\n" + "\n".join(clarifications),
+                query,
                 summarize_call=model_call if model_call is not None else ask_model_with_usage)
+            if omitted_paths:
+                source_context.update(omitted_source_file_count=len(omitted_paths),
+                                      omitted_source_paths=omitted_paths[:24])
             model_files = {}
             record["source_context"] = source_context
         backend = get_execution_backend(execution_backend)
@@ -406,6 +431,7 @@ def reproduce(
             + execution_instructions
             + "代码文件名以 files 中的相对路径为准；不要修复或改写源码。"
             "若 source_context 存在，其路径和行号指向完整副本，摘要仅是导航线索；"
+            "omitted_source_paths 列出部分省略了内容的文件，可能仅省略该文件后半部分。"
             "省略内容不表示代码不存在。证据不足时提问，不得编造未展示实现。"
             "若错误描述存在多种合理解释、预期行为或必要业务前提不清，且差异会改变复现或修复方案，"
             "clarification_required 设为 true，在 clarification_reasons 列出具体未知项，"
@@ -476,7 +502,7 @@ def reproduce(
                     return record
                 # A failed script may have touched its disposable copy; retry from the original baseline.
                 source_dir = task_dir / "source-retry"
-                prepare_source(source, code_text, source_dir)
+                _copy_source(source, code_text, source_dir)
                 execution_dir = task_dir / "execution-retry"
                 execution_dir.mkdir()
             record["execution"] = execution

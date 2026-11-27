@@ -52,6 +52,43 @@ def queued_app(path):
     return app
 
 
+def test_large_uploaded_source_reaches_patch_validation(tmp_path, local_models, monkeypatch):
+    from tests.test_source_context import summary_response
+
+    generated = "# unrelated\n" * 85_000 + "# Full baseline marker\n"
+    payload = project_payload("directory-upload", tmp_path)
+    payload["error_report"] = "Fix bug.py. add(2,1) returns 1 and must return 3."
+    payload["project_files"].append({"path": "generated.py", "content_base64": encoded(generated.encode())})
+    planned = []
+
+    def reproduce_model(prompt):
+        data = json.loads(prompt.split("\n", 1)[1])
+        if "files" in data:
+            planned.append(data["source_context"])
+            return json.dumps({
+                "revised_report": payload["error_report"], "steps": "import bug and call add(2, 1)",
+                "reproduction_code": "from bug import add\n"
+                                     "assert (SOURCE_ROOT / 'generated.py').read_text().endswith('# Full baseline marker\\n')\n"
+                                     "print(add(2, 1))\n",
+                "clarification_required": False, "clarification_reasons": [], "question": "",
+            })
+        return json.dumps({"comparison": "matched", "conclusion": "Actual value is 1 instead of 3",
+                           "evidence": "1", "clarification_required": False, "clarification_reasons": [], "question": ""})
+
+    monkeypatch.setattr("code_repair.reproduction.ask_model", reproduce_model)
+    monkeypatch.setattr("code_repair.reproduction.ask_model_with_usage", summary_response)
+    with TestClient(app_at(tmp_path / "data")) as client:
+        response = client.post("/api/tasks", json=payload)
+        assert response.status_code == 202, response.text
+        task = finished(client, response.json()["state"]["task_id"])
+        assert task["state"]["status"] == "reviewable", task["state"]
+        assert task["state"]["validation"]["passed"] is True
+        assert task["state"]["reproduction"]["execution"]["returncode"] == 0
+    assert len(planned) == 1
+    assert planned[0]["direct_excerpts"][0]["path"] == "bug.py"
+    assert planned[0]["omitted_source_paths"] == ["generated.py"]
+
+
 @pytest.mark.parametrize("kind", ["directory-upload", "zip_archive"])
 def test_upload_idempotency_reuses_content_hashes(tmp_path, monkeypatch, kind):
     fingerprint_decode = Mock(wraps=repair_api.decode_base64)

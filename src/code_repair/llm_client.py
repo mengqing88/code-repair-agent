@@ -258,7 +258,13 @@ def _response_usage(response, settings):
     reported_output = _reported_tokens(usage, "output_tokens")
     input_tokens = reported_input or 0
     output_tokens = reported_output or 0
-    total_tokens = _usage_value(usage, "total_tokens") or input_tokens + output_tokens
+    reported_total = _reported_tokens(usage, "total_tokens")
+    split_total = input_tokens + output_tokens
+    total_tokens = max(reported_total or 0, split_total)
+    usage_complete = (
+        reported_input is not None and reported_output is not None
+        and (reported_total is None or reported_total == split_total)
+    )
     details = usage.get("input_tokens_details") if isinstance(usage, Mapping) else getattr(usage, "input_tokens_details", None)
     cached_tokens = _reported_tokens(details, "cached_tokens")
     if cached_tokens is None:
@@ -266,21 +272,18 @@ def _response_usage(response, settings):
     if reported_input is None or (cached_tokens is not None and cached_tokens > input_tokens):
         cached_tokens = None
 
-    uncached_cost = _estimate_cost_yuan(settings, input_tokens, output_tokens)
+    uncached_cost = _estimate_cost_yuan(settings, input_tokens, output_tokens) if usage_complete else None
     cost = (_estimate_cost_yuan(settings, input_tokens, output_tokens, cached_tokens=cached_tokens)
-            if cached_tokens else uncached_cost)
-    charge_usage(total_tokens, cost)
-    usage_complete = (
-        reported_input is not None and reported_output is not None
-        and total_tokens == input_tokens + output_tokens
-    )
+            if usage_complete and cached_tokens else uncached_cost)
+    charge_usage(total_tokens, cost, usage_complete=usage_complete)
     trace("model.response", "observed", details={
         **{name: getattr(response, name, None) for name in ("id", "model", "system_fingerprint", "status")},
         "input_tokens": reported_input,
         "output_tokens": reported_output,
         "cached_input_tokens": cached_tokens,
-        "uncached_estimated_cost_yuan": uncached_cost if usage_complete else None,
-        "estimated_cost_yuan": cost if usage_complete else None,
+        "usage_complete": usage_complete,
+        "uncached_estimated_cost_yuan": uncached_cost,
+        "estimated_cost_yuan": cost,
         "cache_price_configured": bool(_read_setting(settings, "CHAT_CACHED_INPUT_PRICE_PER_1K_TOKENS")),
     })
     return input_tokens, output_tokens, total_tokens, cost

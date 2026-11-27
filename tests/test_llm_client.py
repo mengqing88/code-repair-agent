@@ -193,6 +193,25 @@ class ModelClientTests(unittest.TestCase):
         self.assertEqual(report["cache_hit_rate_for_reported_usage"], 0.2)
         self.assertIsNone(report["estimated_model_cost_yuan"])
 
+    def test_partial_or_conflicting_usage_deducts_tokens_without_reporting_partial_cost(self) -> None:
+        with self.env_path.open("a", encoding="utf-8") as settings:
+            settings.write("CHAT_INPUT_PRICE_PER_1K_TOKENS=1\nCHAT_OUTPUT_PRICE_PER_1K_TOKENS=2\n")
+        usages = (
+            ({"input_tokens": 100, "total_tokens": 150}, 150),
+            ({"input_tokens": 100, "output_tokens": 50, "total_tokens": 140}, 150),
+        )
+        with patch("code_repair.llm_client.OpenAI") as factory:
+            create = factory.return_value.__enter__.return_value.responses.create
+            for usage, charged in usages:
+                with self.subTest(usage=usage), execution_scope(10) as context:
+                    create.return_value = SimpleNamespace(status="completed", output_text="OK", usage=usage)
+                    response = ask_model_with_usage("test", self.env_path)
+                    self.assertEqual(response.total_tokens, charged)
+                    self.assertEqual(context.tokens, charged)
+                    self.assertIsNone(response.cost_yuan)
+                    self.assertFalse(context.cost_known)
+                    self.assertFalse(context.usage_known)
+
     def test_cost_preflight_does_not_assume_cached_input(self) -> None:
         with self.env_path.open("a", encoding="utf-8") as settings:
             settings.write("CHAT_PRICE_PER_1K_TOKENS=0.5\nCHAT_CACHED_INPUT_PRICE_PER_1K_TOKENS=0\n")
