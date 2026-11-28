@@ -7,11 +7,11 @@ import pytest
 
 
 def pytest_sessionstart(session):
-    """在收集导入 API 前隔离真实 RAG；在线验收使用独立 CLI。"""
-    names = ("CROSS_ENCODER_MODEL", "QDRANT_URL")
-    session.config._rag_original_environment = {name: os.environ.get(name) for name in names}
-    for name in names:
-        os.environ[name] = "off"
+    """Isolate live services and the local HTTP protocol before API test collection."""
+    defaults = {"CROSS_ENCODER_MODEL": "off", "QDRANT_URL": "off",
+                "CHAT_API_STYLE": "responses", "CHAT_COMPLETIONS_SCHEMA_MODE": "json_object"}
+    session.config._rag_original_environment = {name: os.environ.get(name) for name in defaults}
+    os.environ.update(defaults)
 
 
 def pytest_sessionfinish(session, exitstatus):

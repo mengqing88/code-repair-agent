@@ -1,4 +1,4 @@
-"""读取本地模型配置，调用兼容 OpenAI 的 Responses API；直接运行可测试连通性。"""
+"""Read model configuration and call Responses or Chat Completions; share all workflow guards."""
 
 # math：检查向量中的数字是否为有限值；os：读取进程环境变量；sys：访问标准错误流。
 import math
@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from code_repair.runtime_config import load_settings, setting
 from code_repair.personal_memory import memory_instructions
 from code_repair.input_protection import protect_input, model_options
+from code_repair.chat_completions import api_style, schema_mode, chat_request, responses_view
 # OpenAI：兼容接口客户端；其他三个类分别表示连接失败、HTTP 错误和请求超时。
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 from code_repair.resilience import (Fault, bounded_timeout, call_with_retry, charge_usage, current,
@@ -47,7 +48,7 @@ def _budget_encoding(model):
 
 
 def _estimate_input_tokens(request, *, framing_tokens):
-    serialized = json.dumps({k: v for k, v in request.items() if k != "max_output_tokens"},
+    serialized = json.dumps({k: v for k, v in request.items() if k not in {"max_output_tokens", "max_tokens"}},
                             ensure_ascii=False, default=str)
     encoding, method = _budget_encoding(str(request.get("model", "")))
     if encoding is None:
@@ -65,7 +66,8 @@ def limit_request_budget(request, settings, *, force_compaction=False):
     context = current()
     if context is not None:
         context.check()
-    request, policy, input_ceiling = fit_request_context(request, settings, _estimate_input_tokens, force=force_compaction)
+    estimate = lambda candidate, **kwargs: _estimate_input_tokens(_wire_request(candidate, settings), **kwargs)
+    request, policy, input_ceiling = fit_request_context(request, settings, estimate, force=force_compaction)
     requested_output_limit = output_token_limit() or DEFAULT_MAX_OUTPUT_TOKENS
     window_output_limit = min(DEFAULT_MAX_OUTPUT_TOKENS, requested_output_limit, policy.window - input_ceiling)
     if force_compaction:
@@ -73,7 +75,7 @@ def limit_request_budget(request, settings, *, force_compaction=False):
     request["max_output_tokens"] = window_output_limit
     if context is None:
         return request
-    input_ceiling, estimation_method = _estimate_input_tokens(request, framing_tokens=512)
+    input_ceiling, estimation_method = estimate(request, framing_tokens=512)
     used_tokens = context.tokens
     remaining_tokens = (None if context.max_tokens is None else max(0, context.max_tokens - used_tokens))
     output_limit = window_output_limit
@@ -115,6 +117,10 @@ def _is_context_rejection(error):
         and any(term in message for term in ("exceed", "maximum", "too long")))
 
 
+def _wire_request(request, settings):
+    return chat_request(request, schema_mode(settings)) if api_style(settings) == "chat_completions" else request
+
+
 def _send_context_request(client, request, settings, recovery, *, timeout=60.0):
     """One context correction per logical model request, independent of network retries."""
     deadline = time.monotonic() + timeout
@@ -122,20 +128,23 @@ def _send_context_request(client, request, settings, recovery, *, timeout=60.0):
         prepared = limit_request_budget(request, settings, force_compaction=recovery["forced"])
         if recovery.get("rejected") is not None:
             previous = recovery.pop("rejected")
-            before, _ = _estimate_input_tokens(previous, framing_tokens=512)
-            after, _ = _estimate_input_tokens(prepared, framing_tokens=512)
+            before, _ = _estimate_input_tokens(_wire_request(previous, settings), framing_tokens=512)
+            after, _ = _estimate_input_tokens(_wire_request(prepared, settings), framing_tokens=512)
             if after >= before and prepared["max_output_tokens"] >= previous["max_output_tokens"]:
                 raise Fault("context_window_exceeded", "模型拒绝上下文后已无可安全压缩空间，停止重发相同请求",
                             category="validation", next_action="缩小输入或核对模型实际上下文容量")
-        trace("model.request", "prepared", input_data=prepared, required=_trace_required(),
-              details={"context_recovery": recovery["forced"]})
+        wire = _wire_request(prepared, settings)
+        trace("model.request", "prepared", input_data=wire, required=_trace_required(),
+              details={"context_recovery": recovery["forced"], "api_style": api_style(settings)})
         request_remaining = deadline - time.monotonic()
         if request_remaining <= 0:
             raise Fault("deadline_exceeded", "本次模型请求时间预算已耗尽，未继续发送", category="budget")
         remaining = bounded_timeout(min(request_remaining, timeout))
         try:
             options = {"timeout": remaining} if recovery["forced"] else {}
-            return client.responses.create(**prepared, **options)
+            if api_style(settings) == "chat_completions":
+                return responses_view(client.chat.completions.create(**wire, **options))
+            return client.responses.create(**wire, **options)
         except APIStatusError as error:
             if not _is_context_rejection(error):
                 raise
@@ -314,6 +323,8 @@ def _chat_configuration(env_path: Path | None) -> tuple[dict[str, str | None], s
     api_key = _read_setting(settings, "CHAT_API_KEY", "API_KEY")
     base_url = _read_setting(settings, "CHAT_BASE_URL", "BASE_URL").rstrip("/")
     model = (setting("MODEL", settings) or "").strip()
+    if api_style(settings) == "chat_completions":
+        schema_mode(settings)
     if not api_key:
         raise ValueError("请在 .env 或环境变量中填写 CHAT_API_KEY")
     if not base_url:
@@ -380,7 +391,7 @@ def _ask_model_with_tools(model_input, tools, env_path=None):
             return _send_context_request(client, request, settings, context_recovery, timeout=timeout)
 
     response = call_with_retry(
-        "model.responses.tools",
+        "model.chat_completions.tools" if api_style(settings) == "chat_completions" else "model.responses.tools",
         send,
         classify=lambda error: _service_fault(error, "模型工具调用"),
         replay_safe=True,
@@ -389,18 +400,22 @@ def _ask_model_with_tools(model_input, tools, env_path=None):
     )
 
     input_tokens, output_tokens, total_tokens, cost = _response_usage(response, settings)
+    if getattr(response, "adapter_error", None):
+        raise Fault(*response.adapter_error, category="protocol")
     if response.status != "completed":
         raise Fault("model_incomplete", "模型未完成本轮回复，请检查服务状态或输出长度限制", category="protocol")
     output_items = tuple(_response_item_dict(item) for item in getattr(response, "output", ()))
     tool_calls: list[ModelToolCall] = []
+    call_ids = set()
     for item in output_items:
         if item.get("type") != "function_call":
             continue
         call_id = item.get("call_id")
         name = item.get("name")
         arguments = item.get("arguments")
-        if not all(isinstance(value, str) and value for value in (call_id, name, arguments)):
-            raise Fault("model_tool_invalid", "模型返回的函数调用缺少 call_id、name 或 arguments", category="protocol")
+        if not all(isinstance(value, str) and value for value in (call_id, name, arguments)) or call_id in call_ids:
+            raise Fault("model_tool_invalid", "模型返回的函数调用缺少或重复 call_id，或缺少 name/arguments", category="protocol")
+        call_ids.add(call_id)
         tool_calls.append(ModelToolCall(call_id, name, arguments))
 
     text = getattr(response, "output_text", "") or ""
@@ -458,9 +473,12 @@ def _ask_model_with_usage(prompt, env_path=None):
         with OpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0) as client:
             return _send_context_request(client, request, settings, context_recovery, timeout=timeout)
 
-    response = call_with_retry("model.responses", send, classify=lambda e: _service_fault(e, "模型"),
+    response = call_with_retry("model.chat_completions" if api_style(settings) == "chat_completions" else "model.responses",
+                               send, classify=lambda e: _service_fault(e, "模型"),
                                replay_safe=True, parameters={"model": model, "prompt": prompt}, endpoint=base_url)
     input_tokens, output_tokens, total_tokens, cost = _response_usage(response, settings)
+    if getattr(response, "adapter_error", None):
+        raise Fault(*response.adapter_error, category="protocol")
     if response.status != "completed":
         raise Fault("model_incomplete", "模型未完成回复，请检查服务状态或输出长度限制", category="protocol")
     text = response.output_text

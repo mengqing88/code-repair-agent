@@ -17,12 +17,14 @@ from code_repair.diagnostics import sensitive_name
 from code_repair.input_protection import protect_input
 from code_repair.resilience import Fault, digest
 from code_repair.runtime_config import configuration_scope, load_settings
+from code_repair.chat_completions import api_style, schema_mode
 
 
 from code_repair.paths import PACKAGE_ROOT, PROJECT_ROOT
 VERSION = 1
 SETTING_NAMES = (
     "MODEL", "CHAT_BASE_URL", "EMBEDDING_BASE_URL", "BASE_URL", "EMBEDDING_MODEL",
+    "CHAT_API_STYLE", "CHAT_COMPLETIONS_SCHEMA_MODE",
     "CHAT_STRUCTURED_OUTPUT", "CHAT_INPUT_PRICE_PER_1K_TOKENS", "CHAT_OUTPUT_PRICE_PER_1K_TOKENS",
     "CHAT_CACHED_INPUT_PRICE_PER_1K_TOKENS",
     "CHAT_CONTEXT_WINDOW_TOKENS", "CHAT_CONTEXT_OUTPUT_RESERVE_TOKENS", "CHAT_CONTEXT_KEEP_TOOL_ROUNDS",
@@ -250,7 +252,9 @@ def freeze(task, directory, request, knowledge):
                     "dependency_status_reason": None if has_lock else "未发现完整依赖锁文件；仅记录当前已安装版本",
                      "container": _image(image, task["config"]["execution_backend"])},
         "settings": settings,
-        "models": {"protocol": "openai-compatible-responses", "model": settings["values"]["MODEL"],
+        "models": {"protocol": "openai-compatible-" + api_style(settings["values"]).replace("_", "-"),
+                   "schema_mode": schema_mode(settings["values"]) if api_style(settings["values"]) == "chat_completions" else "json_schema",
+                   "model": settings["values"]["MODEL"],
                    "version_status": "provider_model_id_only", "max_output_tokens": 40960,
                    "store": False, "generation_parameters": {"temperature": "provider_default", "seed": "provider_default"}},
         "prompts": {"format": "python_template_sources", "templates": templates},

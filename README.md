@@ -81,7 +81,7 @@ history_cases/    外部案例导入说明
 - CLI 优先从项目 `.env` 或环境变量读取 `KNOWLEDGE_DB_URL`（兼容 `DATABASE_URL`）并使用 PostgreSQL/pgvector；未配置时使用 `--knowledge-base` 指定的本地 SQLite 知识库。向量检索使用 `EMBEDDING_BASE_URL`、`EMBEDDING_API_KEY` 和 `EMBEDDING_MODEL`；只有通过测试且人工接受的修复才会进入成功案例表，拒绝记录进入独立的失败经验表并标记为 `rejected`。
 - 使用 PostgreSQL 时，数据库用户需要有权限创建 `vector` 扩展和项目表；首次检索或保存时会初始化 schema。SQLite 模式无需配置数据库服务，但仍需配置 embeddings 服务才能向量化案例。
 - 前端调用 Python/LangGraph API 创建、查询和审核任务；任务与审核结果由 SQLite 持久保存。在线运行仍依赖后端、模型和执行环境可用。
-- 模型服务需支持 Responses API 函数工具调用。真实服务和 PostgreSQL 是否可用，需在对应环境中单独验证；离线单元测试不证明外部服务已连通。
+- 模型服务可使用 Responses API（默认）或显式设置 `CHAT_API_STYLE=chat_completions`；普通生成、结构化输出和函数工具调用共用客户端与预算。Chat Completions 默认以 JSON Object 请求并在本地做 Pydantic 校验；服务支持严格 Schema 时可设 `CHAT_COMPLETIONS_SCHEMA_MODE=json_schema`。配置示例见 [模型接口配置](deploy/model.env.example)。接口不会在失败后自动切换；真实服务和 PostgreSQL 是否可用，需在对应环境中单独验证。
 
 ## 可靠性配置与验收
 
