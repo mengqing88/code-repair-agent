@@ -396,13 +396,17 @@ _DEFAULT_CIRCUIT = Circuit()
 
 
 def call_with_retry(operation, call, *, classify, replay_safe, parameters=None, endpoint="local",
-                    max_retries=2, sleep=time.sleep, jitter=random.uniform, circuit=None):
+                    max_retries=2, sleep=time.sleep, jitter=random.uniform, circuit=None,
+                    attempt_timeout=60.0, total_timeout=120.0):
+    if any(isinstance(value, bool) or not isinstance(value, (int, float))
+           or not math.isfinite(value) or value <= 0 for value in (attempt_timeout, total_timeout)):
+        raise ValueError("请求超时及重试总等待必须为正的有限秒数")
     ctx = current()
     trace_required = bool(ctx and ctx.trace_path)
     breaker = circuit or (Circuit(ctx.circuit_path) if ctx and ctx.circuit_path else _DEFAULT_CIRCUIT)
     key = digest([operation, endpoint])
     call_id = uuid4().hex
-    local_deadline = time.monotonic() + 120
+    local_deadline = time.monotonic() + total_timeout
     for attempt in range(max_retries + 1):
         if ctx:
             ctx.check()
@@ -422,7 +426,7 @@ def call_with_retry(operation, call, *, classify, replay_safe, parameters=None, 
             ctx.on_request("started", request_id, operation)
             ctx.active_request = request_id
         try:
-            result = call(bounded_timeout(min(60.0, max(0.001, local_deadline - time.monotonic()))))
+            result = call(bounded_timeout(min(attempt_timeout, max(0.001, local_deadline - time.monotonic()))))
         except Exception as error:
             fault = error if isinstance(error, Fault) else classify(error)
             exhausted_retries = (
@@ -445,7 +449,7 @@ def call_with_retry(operation, call, *, classify, replay_safe, parameters=None, 
             except Exception as bookkeeping_error:
                 raise Fault("retry_state_failed", "请求失败且重试状态记录失败，已停止重试", category="storage",
                             causes=[error_info(fault), error_info(bookkeeping_error, operation="circuit.write")]) from bookkeeping_error
-            left = ctx.remaining() if ctx else local_deadline - time.monotonic()
+            left = min(ctx.remaining() if ctx else float("inf"), local_deadline - time.monotonic())
             delay = max(jitter(0, min(8.0, 0.5 * 2**attempt)), fault.retry_after or 0.0)
             retry = fault.category == "transient" and fault.retryable and replay_safe and attempt < max_retries and left > delay + 0.05
             trace(operation, "retry" if retry else "failed", call_id=call_id, attempt=attempt,

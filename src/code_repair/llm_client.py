@@ -30,6 +30,21 @@ from code_repair.resilience import (Fault, bounded_timeout, call_with_retry, cha
 DEFAULT_MAX_OUTPUT_TOKENS = 40_960
 
 
+def _chat_request_timeout(settings):
+    configured = (settings or {}).get("CHAT_REQUEST_TIMEOUT_SECONDS")
+    raw = setting("CHAT_REQUEST_TIMEOUT_SECONDS", settings, configured)
+    if raw is None or raw == "":
+        raw = "60"
+    try:
+        seconds = float(raw)
+        if isinstance(raw, bool) or not math.isfinite(seconds) or not 1 <= seconds <= 600:
+            raise ValueError()
+    except (TypeError, ValueError):
+        raise Fault("model_configuration_invalid", "CHAT_REQUEST_TIMEOUT_SECONDS 必须为 1–600 的有限秒数",
+                    category="configuration") from None
+    return seconds
+
+
 def _trace_required():
     context = current()
     return bool(context and context.trace_path)
@@ -382,6 +397,7 @@ def _ask_model_with_tools(model_input, tools, env_path=None):
 
     settings, api_key, base_url, model = _chat_configuration(env_path)
     _estimate_cost_yuan(settings, 0, 0)
+    request_timeout = _chat_request_timeout(settings)
     request = _response_request(model, model_input, settings, tools=tools)
     context_recovery = {"forced": False}
 
@@ -397,6 +413,7 @@ def _ask_model_with_tools(model_input, tools, env_path=None):
         replay_safe=True,
         parameters={"model": model, "input": model_input, "tools": [tool.get("name") for tool in tools]},
         endpoint=base_url,
+        attempt_timeout=request_timeout, total_timeout=2 * request_timeout,
     )
 
     input_tokens, output_tokens, total_tokens, cost = _response_usage(response, settings)
@@ -467,6 +484,7 @@ def _ask_model_with_usage(prompt, env_path=None):
     settings, api_key, base_url, model = _chat_configuration(env_path)
 
     _estimate_cost_yuan(settings, 0, 0)  # Reject invalid pricing before sending a billable request.
+    request_timeout = _chat_request_timeout(settings)
     request = _response_request(model, prompt, settings)
     context_recovery = {"forced": False}
     def send(timeout):
@@ -475,7 +493,8 @@ def _ask_model_with_usage(prompt, env_path=None):
 
     response = call_with_retry("model.chat_completions" if api_style(settings) == "chat_completions" else "model.responses",
                                send, classify=lambda e: _service_fault(e, "模型"),
-                               replay_safe=True, parameters={"model": model, "prompt": prompt}, endpoint=base_url)
+                               replay_safe=True, parameters={"model": model, "prompt": prompt}, endpoint=base_url,
+                               attempt_timeout=request_timeout, total_timeout=2 * request_timeout)
     input_tokens, output_tokens, total_tokens, cost = _response_usage(response, settings)
     if getattr(response, "adapter_error", None):
         raise Fault(*response.adapter_error, category="protocol")
