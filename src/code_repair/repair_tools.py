@@ -60,7 +60,8 @@ class PatchFormatError(RepairToolError):
                        next_action="根据 Git 补丁诊断修正完整补丁并重新规划")
 
 
-def _git_patch_error(message: str, detail: str, *, truncated: bool = False) -> RepairToolError:
+def _git_patch_error(message: str, detail: str, *, truncated: bool = False,
+                     workspace_root: Path | None = None) -> RepairToolError:
     """只把明确的 Git 补丁诊断交回模型；权限、I/O 等不明退出保守停止。"""
     lines = [line.strip() for line in detail.splitlines() if line.strip()]
     known = (
@@ -72,7 +73,24 @@ def _git_patch_error(message: str, detail: str, *, truncated: bool = False) -> R
     )
     correction = not truncated and bool(lines) and all(
         any(re.fullmatch(pattern, line, re.IGNORECASE) for pattern in known) for line in lines)
-    return (PatchFormatError if correction else RepairToolError)(f"{message}：{detail.strip()}")
+    fault = (PatchFormatError if correction else RepairToolError)(f"{message}：{detail.strip()}")
+    if correction and workspace_root is not None:
+        evidence = []
+        for path, number in dict.fromkeys(re.findall(r"error: patch failed: ([^\r\n]+):(\d+)", detail)):
+            if len(evidence) >= 4:
+                break
+            line = int(number)
+            try:
+                excerpt = read_code(path, workspace_root=workspace_root, max_bytes=4096,
+                                    start_line=max(1, line - 4), end_line=max(1, line + 16))
+            except (RepairToolError, ValueError, OSError):
+                continue
+            candidate = {key: excerpt[key] for key in ("path", "start_line", "end_line", "content", "content_sha256")}
+            if len(json.dumps([*evidence, candidate], ensure_ascii=False)) <= 12_000:
+                evidence.append(candidate)
+        if evidence:
+            fault.details["baseline_evidence"] = evidence
+    return fault
 
 
 EmbeddingFunction = Callable[[str], Sequence[float]]
@@ -965,7 +983,7 @@ def apply_patch(
                          capture_output=True, check=False, timeout=10)
     if parsed.returncode:
         detail, truncated = _limited_text((parsed.stderr or parsed.stdout).decode("utf-8", errors="replace"), max_output_chars)
-        raise _git_patch_error("补丁解析失败", detail, truncated=truncated)
+        raise _git_patch_error("补丁解析失败", detail, truncated=truncated, workspace_root=root)
     actual_paths = set()
     for record in parsed.stdout.decode("utf-8", errors="replace").split("\0"):
         if record:
@@ -980,13 +998,13 @@ def apply_patch(
     )
     if check.returncode != 0:
         detail, truncated = _limited_text((check.stderr or check.stdout).decode("utf-8", errors="replace"), max_output_chars)
-        raise _git_patch_error("补丁检查失败", detail, truncated=truncated)
+        raise _git_patch_error("补丁检查失败", detail, truncated=truncated, workspace_root=root)
     applied = run_process(
         [*command, "-"], cwd=root, input=patch_bytes, capture_output=True, check=False, timeout=30,
     )
     if applied.returncode != 0:
         detail, truncated = _limited_text((applied.stderr or applied.stdout).decode("utf-8", errors="replace"), max_output_chars)
-        raise _git_patch_error("补丁应用失败", detail, truncated=truncated)
+        raise _git_patch_error("补丁应用失败", detail, truncated=truncated, workspace_root=root)
     output, truncated = _limited_text(applied.stdout.decode("utf-8", errors="replace"), max_output_chars)
     return {"paths": sorted(touched), "return_code": applied.returncode, "output": output, "truncated": truncated}
 

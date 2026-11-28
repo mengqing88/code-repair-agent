@@ -298,6 +298,7 @@ def llm_propose_patch(
         "previous_patch_diff": state["patch_diff"],
         "previous_validation": state["validation"],
         "previous_adversarial_review": state.get("adversarial_review"),
+        "previous_application_error": state.get("error_info") if (state.get("error_info") or {}).get("code") == "patch_invalid" else None,
         "last_error": state["last_error"],
         "user_clarifications": state.get("clarifications", []),
         "verified_tool_outcomes": state.get("tool_resolutions", []),
@@ -333,6 +334,8 @@ def llm_propose_patch(
         "clarification_reasons 和 question 为空，并提供 diagnosis 与完整 patch_diff。不要用猜测替用户决定业务行为。"
         "不得编造没有证据的行为，不得修改测试来掩盖问题。"
         "验证失败后工作区会恢复到同一个基线 checkpoint；上一轮补丁仅供分析，"
+        "previous_application_error.details.baseline_evidence 如存在，是 Git 指出的失败位置对应的基线原文，"
+        "请逐字保留这些上下文，不要根据上一轮补丁猜测当前源码。"
         "previous_adversarial_review 是上一候选的独立审查结果；按其中 findings 和源码证据定位拒绝原因，"
         "保留公开接口的参数、类型注解和默认值，重新验证，不要仅凭 previous_validation 通过就忽略审查。"
         "每次都必须返回相对于原始基线的完整补丁，不能在上一轮补丁上追加修改。"

@@ -90,6 +90,11 @@ def test_corrupt_patch_returns_git_error_to_agent_then_validates(repair, invalid
     assert corrected["attempt_count"] == 1 and corrected["remaining_budget"]["attempts"] == 0
     assert corrected["remaining_budget"]["seconds"] < state["remaining_budget"]["seconds"]
     assert corrected["validation"] is None
+    if invalid not in (BAD, FRAGMENT):
+        snippets = corrected["error_info"]["details"]["baseline_evidence"]
+        assert snippets[0]["path"] == "target.py"
+        assert snippets[0]["content"] == "value = 1\n"
+        assert snippets[0]["start_line"] == 1
     assert (root / "target.py").read_text(encoding="utf-8") == "value = 2\n"
 
 
@@ -236,9 +241,26 @@ def test_model_prompt_contains_git_diagnostic_and_rejected_patch(repair):
         payload = json.loads(prompt.split("\n", 1)[1])
         assert payload["previous_patch_diff"] == BAD
         assert "corrupt patch" in payload["last_error"]
+        assert payload["previous_application_error"]["code"] == "patch_invalid"
         return json.dumps({"diagnosis": "修正 hunk 行数", "patch_diff": GOOD, "question": "",
                            "clarification_required": False, "clarification_reasons": []})
     assert llm_propose_patch(corrected, model_call=model)["patch_diff"] == GOOD
+
+
+def test_context_failure_evidence_is_bounded_protected_and_redacted(tmp_path):
+    (tmp_path / "target.py").write_text('api_key = "sensitive-example-value"\nvalue = 1\n', encoding="utf-8")
+    detail = "\n".join(["error: patch failed: target.py:2", "error: target.py: patch does not apply",
+        "error: patch failed: ../outside.py:1", "error: ../outside.py: patch does not apply",
+        "error: patch failed: .env:1", "error: .env: patch does not apply"])
+    fault = repair_tools._git_patch_error("检查失败", detail, workspace_root=tmp_path)
+    assert fault.code == "patch_invalid"
+    snippets = fault.details["baseline_evidence"]
+    assert len(snippets) == 1 and snippets[0]["path"] == "target.py"
+    assert "sensitive-example-value" not in snippets[0]["content"]
+    assert "[redacted]" in snippets[0]["content"]
+    assert len(json.dumps(snippets, ensure_ascii=False)) <= 12000
+    denied = repair_tools._git_patch_error("检查失败", detail + "\nerror: target.py: Permission denied", workspace_root=tmp_path)
+    assert denied.code == "tool_rejected" and not denied.details
 
 
 def test_patch_prompt_requires_context_on_both_sides_of_interior_edit(repair):
