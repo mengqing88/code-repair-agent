@@ -50,6 +50,9 @@ class WorkflowContractError(RuntimeError):
 
 
 MAX_REACT_TOOL_CALLS = 60
+REACT_FINALIZE_TOOL_RESERVE = 12
+REACT_FINALIZE_SECONDS = 90.0
+REACT_FINALIZE_TOKENS = 12_000
 MAX_REACT_TOOL_OUTPUT_CHARS = 20_000
 
 
@@ -294,6 +297,7 @@ def llm_propose_patch(
         "previous_diagnosis": state["diagnosis"],
         "previous_patch_diff": state["patch_diff"],
         "previous_validation": state["validation"],
+        "previous_adversarial_review": state.get("adversarial_review"),
         "last_error": state["last_error"],
         "user_clarifications": state.get("clarifications", []),
         "verified_tool_outcomes": state.get("tool_resolutions", []),
@@ -313,6 +317,8 @@ def llm_propose_patch(
         "每次候选补丁都相对同一 checkpoint 生成，测试命令和目标由程序固定。"
         "测试文件受程序保护，不能修改测试来掩盖问题。"
         "已有源码与复现足以定位时直接给出最终补丁，不必重复读取或检索；"
+        "每轮取证接近工具或时间预算时，程序会关闭工具并要求利用已有证据生成候选。"
+        "按缺陷线索有目的地读取相关实现，不要逐个通读无关测试或反复全仓搜索。"
         "信息充分时直接返回最终 JSON，等待固定流程验证。"
             if tool_executor is not None else ""
         )
@@ -327,6 +333,8 @@ def llm_propose_patch(
         "clarification_reasons 和 question 为空，并提供 diagnosis 与完整 patch_diff。不要用猜测替用户决定业务行为。"
         "不得编造没有证据的行为，不得修改测试来掩盖问题。"
         "验证失败后工作区会恢复到同一个基线 checkpoint；上一轮补丁仅供分析，"
+        "previous_adversarial_review 是上一候选的独立审查结果；按其中 findings 和源码证据定位拒绝原因，"
+        "保留公开接口的参数、类型注解和默认值，重新验证，不要仅凭 previous_validation 通过就忽略审查。"
         "每次都必须返回相对于原始基线的完整补丁，不能在上一轮补丁上追加修改。"
         "返回 JSON 对象，diagnosis、patch_diff 和 question 是字符串，clarification_required 是布尔值，"
         "clarification_reasons 是字符串数组。无歧义时 reason 和 question 留空并返回根因与完整 unified diff；"
@@ -460,6 +468,13 @@ def llm_propose_patch(
     if validated.get("question"):
         return {**validated, **_merge_model_usage(usage, source_context_usage)}
     patch_diff = result["patch_diff"]
+    from code_repair.patch_format import recount_hunks
+    patch_diff, recounted = recount_hunks(patch_diff)
+    if recounted:
+        trace("patch.format", "recounted", details={"hunks": recounted,
+              "original_sha256": hashlib.sha256(result["patch_diff"].encode("utf-8")).hexdigest(),
+              "candidate_sha256": hashlib.sha256(patch_diff.encode("utf-8")).hexdigest(),
+              "source_content_inferred": False})
     update = {"diagnosis": result["diagnosis"], "patch_diff": patch_diff,
               "patch_hash": hashlib.sha256(patch_diff.encode("utf-8")).hexdigest(),
               **_merge_model_usage(usage, source_context_usage)}
@@ -580,6 +595,7 @@ def _run_model_tool_rounds(prompt, state, definitions, execute, additional_tool_
     source_summary_state = source_summary_state if source_summary_state is not None else {"calls": 0}
     started = workflow_clock()
     round_number = 0
+    finalize_reason = None
     from code_repair.action_guard import ActionGuard
     progress_guard = ActionGuard()
     while True:
@@ -594,11 +610,32 @@ def _run_model_tool_rounds(prompt, state, definitions, execute, additional_tool_
                         "token_usage": {"total_tokens": tokens, "input_tokens": input_tokens, "output_tokens": output_tokens},
                         **({"estimated_cost": cost} if known else {})}
         round_number += 1
+        budget = state["remaining_budget"]
+        if finalize_reason is None:
+            if used >= max(1, MAX_REACT_TOOL_CALLS - REACT_FINALIZE_TOOL_RESERVE):
+                finalize_reason = "tool_limit_approaching"
+            elif workflow_clock() - started >= budget["seconds"] - min(REACT_FINALIZE_SECONDS, budget["seconds"] / 4):
+                finalize_reason = "time_reserved_for_candidate"
+            elif tokens >= budget["tokens"] - min(REACT_FINALIZE_TOKENS, budget["tokens"] // 4):
+                finalize_reason = "tokens_reserved_for_candidate"
+        if finalize_reason:
+            items = [{"role": "user", "content": conversation}] if isinstance(conversation, str) else list(conversation)
+            items.append({"role": "developer", "content":
+                "程序已结束本轮工具取证，工具已关闭。复用前面的真实观察，按原任务和输出 Schema 返回完整候选补丁 JSON，"
+                "交给固定流程应用和验证。不得声称执行新工具。只有确实缺少影响业务行为的信息时才提出具体澄清；"
+                "不要仅因工具不可用而要求用户补充信息。候选必须相对原始基线，不能修改测试或编造验证通过。"})
+            conversation = items
+            trace("react.finalize", "started", decision=finalize_reason,
+                  details={"tool_calls_used": used, "tool_limit": MAX_REACT_TOOL_CALLS,
+                           "tools_enabled": False})
         with traced_call("react.model", parameters=conversation, model_round=round_number) as model_trace:
             with output_schema(structured_schema):
-                response = ask_model_with_tools(conversation, definitions)
+                response = (ask_model_with_usage(conversation) if finalize_reason
+                            else ask_model_with_tools(conversation, definitions))
             if not isinstance(response, ModelCallResult):
                 raise WorkflowContractError("工具模式的模型调用必须返回 ModelCallResult")
+            if finalize_reason and response.tool_calls:
+                raise WorkflowContractError("取证结束后的模型不得请求新工具")
             model_trace["result"] = {
                 "tool_calls": [{
                     "call_id": tool.call_id,
@@ -633,13 +670,22 @@ def _run_model_tool_rounds(prompt, state, definitions, execute, additional_tool_
         if workflow_clock() - started >= budget["seconds"]:
             return {"budget_exceeded": True, "budget_code": "deadline_exceeded",
                     "budget_reason": "自动运行时间预算已耗尽", **usage}
-        if used + len(response.tool_calls) > MAX_REACT_TOOL_CALLS:
-            raise budget_fault(f"本轮模型工具调用超过上限 {MAX_REACT_TOOL_CALLS} 次",
-                               code="tool_budget_exceeded")
         if not response.output_items:
             raise WorkflowContractError("模型要求调用工具，但没有返回可继续对话的响应项")
         items = [{"role": "user", "content": conversation}] if isinstance(conversation, str) else list(conversation)
         items.extend(response.output_items)
+        if used + len(response.tool_calls) > MAX_REACT_TOOL_CALLS:
+            # Close every call ID without executing any part of an oversized batch.
+            for tool in response.tool_calls:
+                output = json.dumps({"executed": False, "error": {
+                    "code": "tool_investigation_closed", "message": "整批工具请求超过本轮硬上限；请复用已有观察生成候选"}},
+                    ensure_ascii=False)
+                items.append({"type": "function_call_output", "call_id": tool.call_id, "output": output})
+                if observations is not None:
+                    observations.append({"tool": tool.name, "arguments": tool.arguments, "output": output})
+            finalize_reason = "tool_batch_exceeds_limit"
+            conversation = items
+            continue
         offered = {definition["name"] for definition in definitions}
         prepared, issues = [], {}
         for index, tool in enumerate(response.tool_calls):
@@ -686,6 +732,9 @@ def _run_model_tool_rounds(prompt, state, definitions, execute, additional_tool_
                                      "message": "本轮没有执行任何工具，因为同批调用未全部通过检查"}
         for index, (tool, parsed_arguments) in enumerate(prepared):
             used += 1
+            if finalize_reason:
+                issues[index] = {"code": "tool_investigation_closed", "category": "validation",
+                                 "message": "无进展取证已结束，本次调用未执行；请复用已有观察生成候选"}
             with trace_scope(call_id=model_parent["call_id"], model_round=round_number):
                 # safe_trace_data redacts credentials before persisting; retain useful external parameters too.
                 trace_arguments = _trace_tool_arguments(tool.arguments)
@@ -725,7 +774,13 @@ def _run_model_tool_rounds(prompt, state, definitions, execute, additional_tool_
                         tool_trace["failure"] = failure
                     else:
                         tool_trace["result"] = result
-                    warning = progress_guard.observe(tool.name, parsed_arguments, result)
+                    try:
+                        warning = progress_guard.observe(tool.name, parsed_arguments, result)
+                    except Fault as error:
+                        if error.code != "agent_no_progress" or (external_write and external_write(tool.name)):
+                            raise
+                        finalize_reason = "no_progress"
+                        warning = {"code": error.code, "message": "相同取证没有产生新证据；程序将关闭工具并要求生成候选"}
                     if warning:
                         result = {**result, "progress_warning": warning} if isinstance(result, dict) else {"observation": result, "progress_warning": warning}
                     tool_trace["details"] = {"observation_truncated": len(json.dumps(result, ensure_ascii=False, default=str)) > MAX_REACT_TOOL_OUTPUT_CHARS}

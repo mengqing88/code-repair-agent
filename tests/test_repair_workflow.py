@@ -480,8 +480,8 @@ class RepairWorkflowTests(unittest.TestCase):
                             for item in denied))
         self.assertEqual(result["diagnosis"], "修复并复测")
 
-    def test_llm_propose_patch_stops_when_tool_call_limit_is_reached(self) -> None:
-        """模型持续要求工具时，到达单次修复上限后明确失败而不无限调用。"""
+    def test_llm_propose_patch_finalizes_when_tool_call_limit_is_reached(self) -> None:
+        """取证到达上限后关闭工具，沿用已有观察生成候选。"""
         state = self.initial_state()
         call_turn = ModelCallResult(
             text="", input_tokens=10, output_tokens=5, total_tokens=15, cost_yuan=0.001,
@@ -491,16 +491,18 @@ class RepairWorkflowTests(unittest.TestCase):
                 "arguments": '{"query":"x"}',
             },),
         )
+        final = ModelCallResult(json.dumps({"diagnosis": "修复返回值", "patch_diff": "full diff", "question": "",
+            "clarification_required": False, "clarification_reasons": []}), 10, 5, 15, 0.001)
         with patch("code_repair.repair_workflow.MAX_REACT_TOOL_CALLS", 1), patch(
-            "code_repair.repair_workflow.ask_model_with_tools", side_effect=[call_turn, call_turn],
-        ):
-            with self.assertRaisesRegex(RuntimeError, "超过上限 1") as caught:
-                llm_propose_patch(
-                    state,
-                    tool_definitions=({"type": "function", "name": "search_code"},),
-                    tool_executor=lambda name, arguments: {"matches": []},
-                )
-            self.assertEqual(caught.exception.budget_kind, "tool_calls")
+            "code_repair.repair_workflow.ask_model_with_tools", return_value=call_turn,
+        ) as model, patch("code_repair.repair_workflow.ask_model_with_usage", return_value=final) as finish:
+            result = llm_propose_patch(state,
+                tool_definitions=({"type": "function", "name": "search_code"},),
+                tool_executor=lambda name, arguments: {"matches": []})
+        self.assertEqual(model.call_count, 1)
+        self.assertEqual(finish.call_count, 1)
+        self.assertEqual(result["patch_diff"], "full diff")
+        self.assertEqual(result["token_usage"]["total_tokens"], 30)
 
     def test_llm_failure_becomes_workflow_failure_state(self) -> None:
         """模型调用失败时，提议节点返回失败状态而不是让异常冒出图外。"""

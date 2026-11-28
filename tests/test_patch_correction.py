@@ -19,6 +19,7 @@ from tests.test_repair_api import local_models
 
 GOOD = "--- a/target.py\n+++ b/target.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n"
 BAD = GOOD.replace("@@ -1 +1 @@", "@@ -1,2 +1,2 @@")
+FRAGMENT = GOOD + "\n@@ -33,10 +33,11 @@\n old\n-old\n+new\n"
 
 
 @pytest.fixture
@@ -73,8 +74,8 @@ def repair(tmp_path):
     return root, services, state, events, observations
 
 
-@pytest.mark.parametrize("invalid", [BAD, GOOD.replace("-value = 1", "-value = 9")],
-                         ids=["corrupt", "context_mismatch"])
+@pytest.mark.parametrize("invalid", [BAD, GOOD.replace("-value = 1", "-value = 9"), FRAGMENT],
+                         ids=["corrupt", "context_mismatch", "fragment"])
 def test_corrupt_patch_returns_git_error_to_agent_then_validates(repair, invalid):
     root, services, state, events, observations = repair
     result = build_repair_workflow(services([invalid, GOOD])).invoke(state)
@@ -83,10 +84,47 @@ def test_corrupt_patch_returns_git_error_to_agent_then_validates(repair, invalid
     corrected = observations[1]
     assert corrected["patch_diff"] == invalid
     assert corrected["error_info"]["code"] == "patch_invalid"
-    assert ("corrupt patch" if invalid == BAD else "patch does not apply") in corrected["last_error"].lower()
+    expected = "patch fragment without header" if invalid == FRAGMENT else (
+        "corrupt patch" if invalid == BAD else "patch does not apply")
+    assert expected in corrected["last_error"].lower()
     assert corrected["attempt_count"] == 1 and corrected["remaining_budget"]["attempts"] == 0
     assert corrected["remaining_budget"]["seconds"] < state["remaining_budget"]["seconds"]
     assert corrected["validation"] is None
+    assert (root / "target.py").read_text(encoding="utf-8") == "value = 2\n"
+
+
+def test_tool_limit_finalization_can_correct_patch_and_reach_review(repair, monkeypatch):
+    from code_repair import repair_workflow as workflow
+    from code_repair.llm_client import ModelCallResult, ModelToolCall
+
+    root, services, state, events, _ = repair
+    rejected = GOOD.replace("-value = 1", "-value = 99")
+    turns, candidates = [], []
+    monkeypatch.setattr(workflow, "MAX_REACT_TOOL_CALLS", 1)
+    def investigate(*args):
+        turns.append(args)
+        call = ModelToolCall(f"read-{len(turns)}", "read_code", '{"path":"target.py"}')
+        return ModelCallResult("", 2, 1, 3, None, tool_calls=(call,), output_items=({
+            "type": "function_call", "call_id": call.call_id, "name": call.name, "arguments": call.arguments},))
+    def finish(items):
+        candidates.append(items)
+        if len(candidates) == 2:
+            payload = json.loads(items[0]["content"].split("\n", 1)[1])
+            assert payload["previous_patch_diff"] == rejected
+            assert "patch does not apply" in payload["last_error"].lower()
+        text = json.dumps({"diagnosis": "修正默认值", "patch_diff": rejected if len(candidates) == 1 else GOOD,
+                           "question": "", "clarification_required": False, "clarification_reasons": []})
+        return ModelCallResult(text, 2, 1, 3, None)
+    monkeypatch.setattr(workflow, "ask_model_with_tools", investigate)
+    monkeypatch.setattr(workflow, "ask_model_with_usage", finish)
+    def propose(value):
+        return workflow.llm_propose_patch(value, tool_definitions=({"type": "function", "name": "read_code"},),
+            tool_executor=lambda *args: {"content": (root / "target.py").read_text(encoding="utf-8")})
+    result = build_repair_workflow(replace(services([GOOD]), propose_patch=propose)).invoke(state)
+    assert result["status"] == "reviewable"
+    assert len(turns) == len(candidates) == 2
+    assert events.count("apply") == 2 and events.count("restore") == 1
+    assert result["attempt_count"] == 1 and result["remaining_budget"]["attempts"] == 0
     assert (root / "target.py").read_text(encoding="utf-8") == "value = 2\n"
 
 
@@ -227,6 +265,26 @@ def test_patch_prompt_requires_context_on_both_sides_of_interior_edit(repair):
     assert target.read_bytes() == original.replace("value = 1", "value = 2").encode("utf-8")
 
 
+def test_proposal_receives_specific_reviewer_findings_and_candidate_hash(repair):
+    from code_repair.repair_workflow import llm_propose_patch
+    _, _, state, _, _ = repair
+    prior_hash = hashlib.sha256(BAD.encode()).hexdigest()
+    review = {"approved": False, "summary": "静态审查发现行为或风险变化", "patch_hash": prior_hash,
+              "findings": ["target.py: 公开接口 calculate 的参数或同步/异步契约发生变化"],
+              "checks": [{"aspect": "behavior_compatibility", "verdict": "fail", "path": "target.py",
+                          "quote": "def calculate(value: int):", "reasoning": "不得把原整数输入契约改为字符串"}]}
+    state.update(patch_diff=BAD, patch_hash=prior_hash, adversarial_review=review,
+                 last_error="对抗审查未通过：静态审查发现行为或风险变化")
+    def model(prompt):
+        payload = json.loads(prompt.split("\n", 1)[1])
+        assert payload["previous_adversarial_review"] == review
+        assert payload["previous_patch_diff"] == BAD
+        return json.dumps({"diagnosis":"保持原参数契约", "patch_diff":GOOD, "question":"",
+                           "clarification_required":False, "clarification_reasons":[]})
+    result = llm_propose_patch(state, model_call=model)
+    assert result["patch_diff"] == GOOD and state["adversarial_review"] == review
+
+
 def test_new_task_and_evaluation_defaults_are_twenty_minutes():
     from code_repair.repair_api import TaskInput
     from evaluation.run_agent_ab import BUDGET
@@ -249,14 +307,14 @@ def test_web_durable_apply_replans_with_a_new_operation_key(tmp_path, monkeypatc
         prompts.append(json.loads(prompt.split("\n", 1)[1]))
         result = json.loads(original(prompt))
         if len(prompts) == 1:
-            result["patch_diff"] = re.sub(r"@@.*?@@", "@@ -1,999 +1,999 @@", result["patch_diff"], count=1)
+            result["patch_diff"] = result["patch_diff"].replace("-    return a - b", "-    return a * b")
         return json.dumps(result)
     monkeypatch.setattr(repair_workflow, "ask_model_with_usage", propose)
     with TestClient(app_at(tmp_path / "web")) as client:
         task, source = submit(client, tmp_path)
         assert task["state"]["status"] == "reviewable", task["state"]
         assert task["state"]["attempt_count"] == 1 and len(prompts) == 2
-        assert "corrupt patch" in prompts[1]["last_error"]
+        assert "patch does not apply" in prompts[1]["last_error"]
         assert "return a - b" in (source / "bug.py").read_text()
         with client.app.state.runner.durable_operations.connect() as db:
             rows = db.execute("SELECT key,status FROM operations WHERE task_id=? AND name='apply_patch'",

@@ -65,7 +65,7 @@ def _git_patch_error(message: str, detail: str, *, truncated: bool = False) -> R
     lines = [line.strip() for line in detail.splitlines() if line.strip()]
     known = (
         r"error: corrupt patch at (?:line |<stdin>:)?\d+",
-        r"error: patch fragment without header at line \d+:.*",
+        r"error: patch fragment without header at (?:line \d+|<stdin>:\d+):.*",
         r"error: no valid patches in input.*",
         r"error: patch failed: .+:\d+",
         r"error: .+: patch does not apply",

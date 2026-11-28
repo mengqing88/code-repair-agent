@@ -42,10 +42,47 @@ def test_summary_evidence_is_corrected_without_rerunning_script(tmp_path):
 
 def test_invented_evidence_never_passes_and_corrections_are_bounded(tmp_path):
     record, prompts = run(tmp_path, [plan("from original import value\nprint(value)"),
-                                    comparison("invented"), comparison("still invented")])
+                                    *[comparison("invented") for _ in range(11)]])
     assert record["status"] != "已复现，与报告一致"
-    assert len(prompts) == 3
+    assert len(prompts) == 12
     assert record["error_info"]["code"] == "schema_invalid"
+    assert len(record["execution_attempts"]) == 1
+
+
+def test_server_log_reference_resolves_to_real_output_without_reexecution(tmp_path):
+    source = tmp_path / "original.py"
+    source.write_text("value = 1\n", encoding="utf-8")
+    prompts = []
+    def model(prompt):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return json.dumps(plan("from original import value\nprint(value)"))
+        payload = json.loads(prompt.split("\n", 1)[1])
+        option = next(item for item in payload["evidence_options"] if item["text"] == "1")
+        assert option["id"].startswith("log:")
+        return json.dumps(comparison(option["id"]))
+    record = reproduce({"type": "python_file", "path": str(source)}, "value 应为 2，实际为 1",
+                       work_root=tmp_path / "work", model_call=model, execution_backend="host")
+    assert record["status"] == "已复现，与报告一致"
+    assert record["comparison"]["evidence"] == "1"
+    assert len(prompts) == 2 and len(record["execution_attempts"]) == 1
+
+
+def test_log_references_are_bounded_and_cannot_reference_other_execution():
+    import pytest
+    from code_repair.reproduction import _comparison_evidence_options, _validate_comparison_evidence
+    execution = {"stdout": "\n".join("FAILED " + str(i) + " x" * 1000 for i in range(100)),
+                 "stderr": "AssertionError: original"}
+    options = _comparison_evidence_options(execution)
+    assert len(options) <= 8 and all(len(item["text"]) <= 512 for item in options)
+    original = options[-1]["id"]
+    changed = {"stdout": "different output", "stderr": "different failure"}
+    with pytest.raises(ValueError, match="连续原文"):
+        _validate_comparison_evidence(comparison(original), changed, _comparison_evidence_options(changed))
+    for item in options:
+        value = comparison(item["id"])
+        _validate_comparison_evidence(value, execution, options)
+        assert value["evidence"] == item["text"] and item["text"] in execution[item["stream"]]
 
 
 def test_source_root_resolves_source_instead_of_script_directory(tmp_path):
