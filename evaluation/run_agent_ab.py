@@ -24,7 +24,7 @@ from code_repair.execution_manifest import (SnapshotKnowledge, freeze, runtime_i
 from code_repair.input_protection import protect_input
 from code_repair.knowledge_base import KnowledgeBase, _case_search_text, build_case_document
 from code_repair.llm_client import _chat_configuration, embed_texts
-from code_repair.repair_state import create_initial_state
+from code_repair.repair_state import DEFAULT_MAX_MODEL_TOKENS, create_initial_state
 from code_repair.repair_tools import RepairToolbox, create_checkpoint_workspace, remove_checkpoint_workspace
 from code_repair.repair_workflow import build_repair_workflow
 from code_repair.reproduction import reproduce
@@ -33,7 +33,7 @@ from code_repair.resilience import (cleanup_scope, digest, error_info, execution
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BUDGET = {"runtime_seconds": 1200, "tokens": 200000, "cost_yuan": 0.1, "repair_attempts": 10}
+BUDGET = {"runtime_seconds": 1200, "tokens": DEFAULT_MAX_MODEL_TOKENS, "cost_yuan": 0.1, "repair_attempts": 10}
 
 
 def stop_unknown_usage(event, request_id, operation):

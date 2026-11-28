@@ -390,7 +390,7 @@ def _run_repair_workflow_scoped(args, source, error_report, project_root):
             result["question"] = record.get("question") or "复现未能确认报告中的问题，请补充触发条件。"
         return result
 
-    # create_initial_state() 使用项目约定的默认预算：10 次、1200 秒、200000 Token、0.10 元。
+    # create_initial_state() 使用项目约定的默认预算：10 次、1200 秒、100000000 Token、0.10 元。
     initial_state = create_initial_state(
         task_id=task_id,
         source=source,

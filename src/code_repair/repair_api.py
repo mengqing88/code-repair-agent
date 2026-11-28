@@ -124,7 +124,7 @@ def _allowed_request_origin(origin: str, authority: str, public_origins: set[str
 
 from code_repair.agent_cli import check_source
 from code_repair.knowledge_base import KnowledgeBase
-from code_repair.repair_state import create_initial_state
+from code_repair.repair_state import DEFAULT_MAX_MODEL_TOKENS, create_initial_state
 from code_repair.repair_tools import RepairToolbox, create_checkpoint_workspace, restore_checkpoint_workspace
 from code_repair.repair_workflow import build_repair_workflow, next_node_after
 from code_repair.recovery_store import (DISPATCH_READY, ProgressStore, initial_progress, setup_recovery, ServiceLock,
@@ -261,7 +261,7 @@ class DeadLetterInput(BaseModel):
 class BudgetExtensionInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     seconds: float = Field(default=0.0, ge=0, le=3600)
-    tokens: int = Field(default=0, ge=0, le=200_000)
+    tokens: int = Field(default=0, ge=0, le=DEFAULT_MAX_MODEL_TOKENS)
     cost: float = Field(default=0.0, ge=0, le=100)
     attempts: int = Field(default=0, ge=0, le=20)
     reason: str = Field(min_length=1, max_length=2000)

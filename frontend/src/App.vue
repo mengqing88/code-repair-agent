@@ -4,7 +4,7 @@ import type { BudgetKind, RepairTask, ReviewRecord, TaskDraft, TaskTracePage } f
 import { statusLabels } from "./types";
 import { ApiError, createTask, getRequest, getTask, reviewTask, clarifyTask, extendTaskBudget, authorizeTool, resolveToolOutcome as resolveToolOutcomeApi, taskFingerprint, getSession, logout, setApiSession, type BudgetExtensionRequest, type Session, type User } from "./api";
 import { subscribeTask, type StreamState } from "./task-stream";
-import { tokenBudgetExtensionBlocker, validTokenBudgetGrant } from "./task-budget";
+import { MAX_TOKEN_BUDGET_GRANT, tokenBudgetExtensionBlocker, validTokenBudgetGrant } from "./task-budget";
 import AppIcon from "./components/AppIcon.vue";
 import TaskComposer from "./components/TaskComposer.vue";
 import ReviewPanel from "./components/ReviewPanel.vue";
@@ -89,7 +89,7 @@ function loadBudgetGrant(taskId: string) {
     if (saved === null) return null;
     if (typeof saved !== "object" || saved.task_id !== taskId
       || typeof saved.request_id !== "string" || !/^[A-Za-z0-9_-]{8,128}$/.test(saved.request_id)
-      || !Number.isInteger(saved.tokens) || saved.tokens < 1 || saved.tokens > 200_000
+      || !Number.isInteger(saved.tokens) || saved.tokens < 1 || saved.tokens > MAX_TOKEN_BUDGET_GRANT
       || typeof saved.reason !== "string" || !saved.reason.trim() || saved.reason.length > 2000) {
       throw new Error("invalid budget extension request");
     }
@@ -465,7 +465,7 @@ onUnmounted(() => { generation++; clearTimeout(poll); closeTaskStream(); window.
           <span :class="{ active: page === 'review' }">3 执行与审核</span>
         </div>
       </div>
-      <div class="budget-line"><span>默认预算</span><span class="mono">10 次修复重试 · 1200 秒 · 200,000 tokens · ¥0.10（需配置价格）</span></div>
+      <div class="budget-line"><span>默认预算</span><span class="mono">10 次修复重试 · 1200 秒 · 100,000,000 tokens · ¥0.10（需配置价格）</span></div>
       <p v-if="pending" class="preview-notice">存在尚未确认的提交。<button class="text-button" :disabled="busy" @click="recoverSubmission">查询原提交状态</button></p>
       <p v-if="error" class="error-message" role="alert">{{ error }} <button v-if="page !== 'prepared'" class="text-button" :disabled="refreshing" @click="refresh()">重新读取任务</button></p>
       <section v-if="page === 'new'" class="panel">
@@ -522,8 +522,8 @@ onUnmounted(() => { generation++; clearTimeout(poll); closeTaskStream(); window.
           <p v-if="budgetMarker" class="preview-notice">耗尽项：{{ budgetMarker }}</p>
           <form v-if="showTokenBudgetExtension" class="resolution-form" @submit.prevent="submitTokenBudgetExtension">
             <strong>追加模型 Token 预算</strong>
-            <p class="input-hint">追加额度用于当前任务后续模型输入与输出；不会增加时间或费用预算。单次最多 200,000 Token。</p>
-            <label class="field"><span>追加 Token 数量</span><input v-model.number="budgetTokens" type="number" min="1" max="200000" step="1" inputmode="numeric" :disabled="busy || pendingBudgetGrant?.task_id === task.state.task_id" required /></label>
+            <p class="input-hint">追加额度用于当前任务后续模型输入与输出；不会增加时间或费用预算。单次最多 {{ MAX_TOKEN_BUDGET_GRANT.toLocaleString("en-US") }} Token。</p>
+            <label class="field"><span>追加 Token 数量</span><input v-model.number="budgetTokens" type="number" min="1" :max="MAX_TOKEN_BUDGET_GRANT" step="1" inputmode="numeric" :disabled="busy || pendingBudgetGrant?.task_id === task.state.task_id" required /></label>
             <label class="field"><span>追加原因</span><textarea v-model="budgetReason" maxlength="2000" rows="2" :disabled="busy || pendingBudgetGrant?.task_id === task.state.task_id" placeholder="说明还需要预算完成什么" required /></label>
             <p v-if="pendingBudgetGrant?.task_id === task.state.task_id" class="preview-notice">存在未确认的追加请求；重试将沿用原额度和请求号。</p>
             <button class="button primary" type="submit" :disabled="!canSubmitTokenGrant">{{ busy ? '提交中…' : pendingBudgetGrant?.task_id === task.state.task_id ? '查询并继续' : '追加 Token 并继续' }}</button>

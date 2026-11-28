@@ -91,21 +91,30 @@ def _run_two_processes(target, args, process_args=None):
         results.close()
 
 
-def test_budget_grant_is_atomic_idempotent_and_keeps_manifest(tmp_path, monkeypatch):
+@pytest.mark.parametrize("existing_tokens,granted_tokens", [(0, 5000), (10855, 99600000), (0, 100000000)])
+def test_budget_grant_is_atomic_idempotent_and_keeps_manifest(tmp_path, monkeypatch, existing_tokens, granted_tokens):
     app, client, task = paused_task(tmp_path, monkeypatch)
     runner = app.state.runner
     task_id = task["state"]["task_id"]
+    task["state"]["remaining_budget"]["tokens"] = existing_tokens
+    task["state"].setdefault("accounting", {})["tokens_observed"] = 389145 if existing_tokens else 0
+    accounting = deepcopy(task["state"]["accounting"])
+    task["progress"].update(committed_state=deepcopy(task["state"]), state_hash=digest(task["state"]))
+    runner.store.put(task)
     path = runner.store.root / "tasks" / task_id / "execution-manifest.json"
     original = path.read_bytes()
-    grant = {"request_id": "grant-0001", "tokens": 5000, "seconds": 180.0, "reason": "继续处理这个缺陷"}
+    grant = {"request_id": "grant-0001", "tokens": granted_tokens, "seconds": 180.0, "reason": "继续处理这个缺陷"}
     url = f"/api/tasks/{task_id}/budget"
+    assert client.post(url, json={**grant, "tokens": 100000001}).status_code == 422
+    assert runner.store.get(task_id)["state"]["remaining_budget"]["tokens"] == existing_tokens
     response = client.post(url, json=grant)
     assert response.status_code == 202, response.text
     resumed = response.json()
-    assert resumed["state"]["remaining_budget"]["tokens"] == 5000
+    assert resumed["state"]["remaining_budget"]["tokens"] == existing_tokens + granted_tokens
+    assert resumed["state"]["accounting"] == accounting
     assert resumed["execution"] == "queued"
     assert client.post(url, json=grant).status_code == 202
-    assert runner.store.get(task_id)["state"]["remaining_budget"]["tokens"] == 5000
+    assert runner.store.get(task_id)["state"]["remaining_budget"]["tokens"] == existing_tokens + granted_tokens
     assert path.read_bytes() == original
     assert client.post(url, json={**grant, "tokens": 6000}).status_code == 409
     with runner.store.connect() as db:
@@ -113,7 +122,7 @@ def test_budget_grant_is_atomic_idempotent_and_keeps_manifest(tmp_path, monkeypa
     restarted = RepairRunner(runner.store.root)
     monkeypatch.setattr(restarted, "submit", lambda *args: None)
     principal = runner.accounts.owner(task_id)
-    assert restarted.extend_budget(task_id, BudgetExtensionInput(**grant), principal)["state"]["remaining_budget"]["tokens"] == 5000
+    assert restarted.extend_budget(task_id, BudgetExtensionInput(**grant), principal)["state"]["remaining_budget"]["tokens"] == existing_tokens + granted_tokens
     restarted.pool.shutdown()
     runner.pool.shutdown()
     client.close()
@@ -225,13 +234,13 @@ def test_token_estimate_does_not_treat_chinese_bytes_as_tokens(tmp_path):
     assert event["details"]["remaining_tokens"] == 13000
 
 
-def test_tenfold_defaults_are_sent():
+def test_task_token_default_keeps_per_request_output_bounded():
     from code_repair.llm_client import DEFAULT_MAX_OUTPUT_TOKENS
     from code_repair.repair_state import DEFAULT_MAX_MODEL_TOKENS, create_initial_state
-    assert DEFAULT_MAX_MODEL_TOKENS == 200000
+    assert DEFAULT_MAX_MODEL_TOKENS == 100000000
     assert DEFAULT_MAX_OUTPUT_TOKENS == 40960
     state = create_initial_state("budget", {"type": "pasted_code"}, "返回值错误")
-    assert state["remaining_budget"]["tokens"] == 200000
+    assert state["remaining_budget"]["tokens"] == 100000000
     with execution_scope(10, max_tokens=state["remaining_budget"]["tokens"]):
         result = limit_request_budget({"model": "unknown", "input": "simple input"}, {})
     assert result["max_output_tokens"] == 40960

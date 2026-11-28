@@ -38,7 +38,7 @@ def test_settings_do_not_drift_but_credentials_rotate(frozen, monkeypatch):
     assert "a-private-test-credential" not in (directory / "execution-manifest.json").read_text(encoding="utf-8")
     assert verify(task, directory) == manifest
     assert manifest["models"]["max_output_tokens"] == 40960
-    assert task["state"]["remaining_budget"]["tokens"] == 200000
+    assert task["state"]["remaining_budget"]["tokens"] == 100000000
 
 
 @pytest.mark.parametrize("field,value", [("allowed_paths", ["."]), ("test_targets", ["other.py"]),

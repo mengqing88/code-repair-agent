@@ -1,5 +1,7 @@
 import type { RepairTask } from "./types";
 
+export const MAX_TOKEN_BUDGET_GRANT = 100_000_000;
+
 export function tokenBudgetExtensionBlocker(task: RepairTask | null): string {
   if (!task || task.state.status !== "budget_exceeded"
     || (task.state.budget_exhausted !== "tokens" && task.state.error_info?.budget_kind !== "tokens")) return "";
@@ -15,5 +17,5 @@ export function tokenBudgetExtensionBlocker(task: RepairTask | null): string {
 }
 
 export function validTokenBudgetGrant(tokens: number | null, reason: string): boolean {
-  return Number.isInteger(tokens) && tokens !== null && tokens >= 1 && tokens <= 200_000 && !!reason.trim();
+  return Number.isInteger(tokens) && tokens !== null && tokens >= 1 && tokens <= MAX_TOKEN_BUDGET_GRANT && !!reason.trim();
 }

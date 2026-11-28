@@ -171,8 +171,10 @@ test("Token continuation requires a safely paused token-exhausted task with othe
   assert.match(exports.tokenBudgetExtensionBlocker({ ...task, state: { ...task.state, remaining_budget: { ...task.state.remaining_budget, cost: 0 } } }), /费用预算也已耗尽/);
   assert.match(exports.tokenBudgetExtensionBlocker({ ...task, state: { ...task.state, error_info: { outcome_unknown: true } } }), /未核实/);
   assert.equal(exports.tokenBudgetExtensionBlocker({ ...task, state: { ...task.state, status: "failed" } }), "");
-  assert.equal(exports.validTokenBudgetGrant(200000, "继续验证"), true);
-  assert.equal(exports.validTokenBudgetGrant(200001, "继续验证"), false);
+  assert.equal(exports.MAX_TOKEN_BUDGET_GRANT, 100000000);
+  assert.equal(exports.validTokenBudgetGrant(100000000, "继续验证"), true);
+  assert.equal(exports.validTokenBudgetGrant(100000001, "继续验证"), false);
+  assert.equal(exports.validTokenBudgetGrant(99999999.5, "继续验证"), false);
   assert.equal(exports.validTokenBudgetGrant(0, "继续验证"), false);
   assert.equal(exports.validTokenBudgetGrant(5000, "  "), false);
 });
