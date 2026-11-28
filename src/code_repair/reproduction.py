@@ -406,7 +406,7 @@ def reproduce(
         files = prepare_source(source, code_text, source_dir, query=query, omitted_paths=omitted_paths)
         source_context = None
         model_files = files
-        if omitted_paths or sum(len(content) for content in files.values()) > 100_000:
+        if not reproduce_command and (omitted_paths or sum(len(content) for content in files.values()) > 100_000):
             source_context, _ = compress_source_context(
                 [{"path": path, "content": content} for path, content in files.items()],
                 query,
@@ -469,7 +469,18 @@ def reproduce(
                 compile(value["reproduction_code"], "reproduce.py", "exec")
         plan_contract = (ReproductionPlan if language == "python" and not reproduce_command
                          else FixedCommandReproductionPlan)
-        plan, _ = generate_object(plan_prompt, call, plan_contract, validate=validate_plan, max_corrections=1)
+        if reproduce_command:
+            plan = FixedCommandReproductionPlan(
+                revised_report=error_report,
+                steps="在隔离副本运行已冻结命令，再以真实输出核对原始报告："
+                      + json.dumps(list(reproduce_command), ensure_ascii=False),
+                reproduction_code="", question="", clarification_required=False, clarification_reasons=[],
+            ).model_dump()
+            record["planning_mode"] = "fixed_command"
+            trace("reproduction.plan", "fixed_command", details={"model_called": False,
+                  "source_file_count": len(files), "command": list(reproduce_command)})
+        else:
+            plan, _ = generate_object(plan_prompt, call, plan_contract, validate=validate_plan, max_corrections=1)
         # name：模型协议要求的四个字段名；required_text() 检查每个字段确实是字符串。
         for name in ("revised_report", "steps", "reproduction_code", "question"):
             record[name] = required_text(plan, name)

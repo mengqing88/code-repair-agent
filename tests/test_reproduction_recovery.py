@@ -1,5 +1,6 @@
 """Exercise real script execution with bounded, simulated model corrections."""
 import json
+import sys
 from pathlib import Path
 
 from code_repair.reproduction import reproduce
@@ -83,6 +84,29 @@ def test_log_references_are_bounded_and_cannot_reference_other_execution():
         value = comparison(item["id"])
         _validate_comparison_evidence(value, execution, options)
         assert value["evidence"] == item["text"] and item["text"] in execution[item["stream"]]
+
+
+def test_large_source_fixed_command_runs_before_single_small_comparison(tmp_path, monkeypatch):
+    from code_repair import reproduction as module
+    source = tmp_path / "original.py"
+    source.write_text("# PRIVATE_SOURCE_MARKER\n" * 10000 + "value = 1\n", encoding="utf-8")
+    monkeypatch.setattr(module, "compress_source_context", lambda *args, **kwargs:
+                        (_ for _ in ()).throw(AssertionError("fixed command must not summarize source")))
+    prompts = []
+    def model(prompt):
+        prompts.append(prompt)
+        assert "PRIVATE_SOURCE_MARKER" not in prompt and len(prompt) < 8000
+        payload = json.loads(prompt.split("\n", 1)[1])
+        assert payload["execution"]["stdout"].strip() == "1"
+        assert "files" not in payload
+        return json.dumps(comparison("1"))
+    record = reproduce({"type": "python_file", "path": str(source)}, "value 应为 2，实际为 1",
+        work_root=tmp_path / "work", model_call=model, execution_backend="host",
+        reproduce_command=(sys.executable, "-c", "from original import value; print(value)"))
+    assert record["status"] == "已复现，与报告一致"
+    assert record["planning_mode"] == "fixed_command" and len(prompts) == 1
+    assert len(record["execution_attempts"]) == 1
+    assert source.read_text(encoding="utf-8").endswith("value = 1\n")
 
 
 def test_source_root_resolves_source_instead_of_script_directory(tmp_path):
