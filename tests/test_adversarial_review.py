@@ -69,3 +69,37 @@ def test_public_api_break_is_blocked_even_if_sample_test_passes(candidate):
 def test_missing_reviewer_fails_closed():
     with pytest.raises(Fault, match="未配置"):
         unavailable_review({})
+
+
+@pytest.mark.parametrize("changed_type", [False, True])
+def test_static_review_compares_raw_sources_while_model_stays_redacted(tmp_path, changed_type):
+    source = tmp_path / "source"
+    source.mkdir()
+    before = "def add(a, b, idempotency_token: str | None = None):\n    return a - b\n"
+    (source / "bug.py").write_text(before, encoding="utf-8")
+    (source / "test_bug.py").write_text("from bug import add\ndef test_sample():\n    assert add(2, 1) == 3\n", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    revision = create_checkpoint_workspace(source, workspace)
+    toolbox = RepairToolbox(workspace, allowed_paths=("bug.py",), checkpoint_revision=revision,
+                            test_targets=("test_bug.py",), execution_backend="host")
+    after = before.replace("return a - b", "return a + b")
+    if changed_type:
+        after = after.replace("idempotency_token: str", "idempotency_token: int")
+    patch = "".join(difflib.unified_diff(before.splitlines(True), after.splitlines(True),
+                                       fromfile="a/bug.py", tofile="b/bug.py"))
+    toolbox.apply_model_patch(patch)
+    state = create_initial_state("redacted-review", {"type": "python_file"}, "数字加法返回值错误")
+    state.update(patch_diff=patch, patch_hash=hashlib.sha256(patch.encode()).hexdigest())
+    assert "idempotency_token: [redacted]" in toolbox.read_code("bug.py")["content"]
+    calls = []
+    def model(prompt):
+        calls.append(prompt)
+        payload = json.loads(prompt.split("\n", 1)[1])
+        assert "idempotency_token: str" not in payload["sources"]["bug.py"]["baseline"]
+        assert "idempotency_token: str" not in payload["sources"]["bug.py"]["patched"]
+        return review_reply()
+    result = review_patch(state, toolbox, model)
+    assert result["approved"] is (not changed_type)
+    assert len(calls) == (0 if changed_type else 1)
+    if changed_type:
+        assert any("参数" in item for item in result["findings"])

@@ -81,7 +81,7 @@ def static_findings(before, after, path):
 
 
 def review_patch(state, toolbox, model_call=None):
-    from code_repair.repair_tools import _check_patch_scope
+    from code_repair.repair_tools import _check_patch_scope, _workspace_path
     patch = state.get("patch_diff") or ""
     if hashlib.sha256(patch.encode()).hexdigest() != state.get("patch_hash"):
         raise Fault("review_hash_mismatch", "审查补丁哈希不一致", category="validation")
@@ -97,11 +97,17 @@ def review_patch(state, toolbox, model_call=None):
         before = result.stdout if result.returncode == 0 else ""
         try:
             after = toolbox.read_code(path)["content"]
+            # Local AST checks must compare original source on both sides. Redaction
+            # can change annotations; only the model-facing view is sanitized.
+            raw_path = _workspace_path(toolbox.workspace_root, path, must_exist=True)
+            if raw_path.stat().st_size > 100_000:
+                raise ValueError("static review source exceeds bounded read")
+            after_raw = raw_path.read_text(encoding="utf-8")
         except Exception:
             raise Fault("review_source_unavailable", "无法读取完整受审源码，已停止审查", category="validation") from None
         sources[path] = {"baseline": protect_input(before), "patched": after}
         if path.endswith(".py"):
-            findings.extend(static_findings(before, after, path))
+            findings.extend(static_findings(before, after_raw, path))
     if findings:
         return {"approved": False, "summary": "静态审查发现行为或风险变化", "findings": findings,
                 "patch_hash": state["patch_hash"], "checks": [], "reviewer_version": 1}
