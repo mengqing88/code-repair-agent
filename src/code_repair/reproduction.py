@@ -26,6 +26,7 @@ from code_repair.docker_executor import BindMount, get_execution_backend, run_ex
 from code_repair.resilience import Fault, error_info, run_process, trace
 from code_repair.language_support import default_code_filename, detect_language, is_code_path, normalize_language
 from code_repair.source_context import SOURCE_SUMMARY_THRESHOLD_CHARS, compress_source_context
+from code_repair.execution_context import model_execution_view
 
 
 MAX_REPRODUCTION_SOURCE_CHARS = 1_000_000
@@ -560,6 +561,7 @@ def reproduce(
                     "缺依赖、脚本本身出错、未执行到报告所述操作，应判 inconclusive。"
                     "若实际问题不同，判 mismatch；不得擅自改为修复其他问题。"
                     "优先把 evidence 填为 evidence_options 中与原始问题相关的一个 id；服务端会取回该编号绑定的真实原文再校验。"
+                    "execution 日志可能是带省略标记的窗口，省略标记不是原文；完整日志仍保存在执行记录。"
                     "不要改写 id，不要把多个编号拼接，也不要引用此前任务的编号。"
                     "也可从 execution.stdout 或 execution.stderr 中逐字复制一段短的连续原文作为 evidence，"
                     "解码 JSON 后的字符串必须原样存在于日志中；保留空格、引号和换行，不添加概述、前缀或省略号。"
@@ -570,7 +572,7 @@ def reproduce(
                     "clarification_required 是布尔值，clarification_reasons 是字符串数组。\n"
                     + json.dumps({"original_report": error_report, "user_clarifications": clarifications,
                                   "revised_report": record["revised_report"],
-                                  "reproduction_code": record["reproduction_code"], "execution": execution,
+                                  "reproduction_code": record["reproduction_code"], "execution": model_execution_view(execution),
                                   "evidence_options": evidence_options}, ensure_ascii=False),
                     call, ReproductionComparison,
                     validate=lambda value: _validate_comparison_evidence(value, execution, evidence_options),

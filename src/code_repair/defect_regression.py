@@ -11,6 +11,7 @@ from typing import Callable, Mapping
 
 from code_repair.llm_client import ModelCallResult, ask_model_with_usage
 from code_repair.model_contracts import generate_object, RegressionPlan
+from code_repair.execution_context import model_execution_view
 
 
 def _expected_exceptions(tree: ast.AST) -> set[str]:
@@ -72,6 +73,8 @@ def generate_regression_test(
         "报告包含多个缺陷时，只选一个已有明确预期的最小失败输入，验证该缺陷即可；"
         "不要把多个领域、多个业务步骤或顺带推测的新期望拼进同一个用例。"
         "为每个数值预期核对完整前提，例如原有折扣、税率和运费；不能省略已有规则后自行计算期望。"
+        "执行日志是带省略标记的窗口，不是完整输出；本次没有文件或终端工具，只返回测试 JSON，"
+        "已有明确的最小预期时直接构造用例，不要发明工具调用。"
         "只提供一个无参数 test 函数的函数体，导入也放在函数体内，使用工作区内的相对路径。"
         "不能修改或替代被测实现、伪造返回值、无条件抛错、跳过测试、使用 xfail、"
         "启动子进程、安装依赖或访问网络。不要引用复现副本或原始源码的绝对路径。"
@@ -86,7 +89,7 @@ def generate_regression_test(
             "revised_report": reproduction.get("revised_report"),
             "steps": reproduction.get("steps"),
             "reproduction_code": reproduction.get("reproduction_code"),
-            "execution": reproduction.get("execution"),
+            "execution": model_execution_view(reproduction.get("execution")),
             "code_text": code_text,
         }, ensure_ascii=False, default=str)
     )

@@ -80,6 +80,7 @@ def test_structured_output_preserves_contract(http_model, mode):
     assert body["response_format"]["type"] == mode
     if mode == "json_object":
         assert json.dumps(SCHEMA["schema"], ensure_ascii=False) in body["messages"][1]["content"]
+        assert "本次未提供工具" in body["messages"][1]["content"]
     else:
         assert body["response_format"]["json_schema"] == {**SCHEMA, "strict": True}
 

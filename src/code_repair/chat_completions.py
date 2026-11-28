@@ -87,7 +87,9 @@ def chat_request(request, mode="json_object"):
         else:
             wire["response_format"] = {"type": "json_object"}
             messages.insert(1 if request.get("instructions") else 0, {"role": "system", "content": (
-                "最终文字回复必须为符合以下 JSON Schema 的 JSON 对象；需要工具时先返回工具调用。\n"
+                "最终文字回复必须为符合以下 JSON Schema 的 JSON 对象；"
+                + ("需要工具时先返回获准工具调用。\n" if request.get("tools") else
+                   "本次未提供工具，只返回最终 JSON，不要生成工具调用对象。\n")
                 + json.dumps(text_format["schema"], ensure_ascii=False))})
     return wire
 
