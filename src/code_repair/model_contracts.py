@@ -8,7 +8,8 @@ import textwrap
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from code_repair.resilience import Fault, current, output_schema, trace, error_info
+from code_repair.resilience import (Fault, current, output_schema, trace, error_info,
+                                    stage_correction_limit, stage_remaining_seconds)
 
 
 class Contract(BaseModel):
@@ -264,14 +265,38 @@ def parse_object(text):
     return value
 
 
+def _corrections_exhausted(rejected, *, exhausted_by):
+    """纠错用尽时保留真实失败：区分次数用尽与阶段预算不足，不伪装成成功或静默截断。"""
+    last = rejected[-1] if rejected else None
+    message = ("模型输出未通过校验，阶段时间预算不足，已停止纠错" if exhausted_by == "stage_budget"
+               else "模型输出未通过校验，纠错次数已用尽")
+    fault = Fault("schema_invalid", message, category="validation",
+                  next_action="检查输入与输出契约，补充信息后重试",
+                  issues=(last or {}).get("issues", []),
+                  causes=[item["cause"] for item in rejected][-3:],
+                  details={"exhausted_by": exhausted_by, "rejected_count": len(rejected)})
+    trace("model.output", "corrections_exhausted", fault=fault, decision="stop",
+          details={"exhausted_by": exhausted_by, "rejected_count": len(rejected),
+                   "last_issues": (last or {}).get("issues", [])})
+    return fault
+
+
 def generate_object(prompt, call, contract, *, validate=None, max_corrections=10):
     original = prompt
     tokens = cost = 0
     input_tokens = output_tokens = 0
     cost_known = True
+    # 阶段策略只能收紧纠错次数；未进入阶段时保持调用方原有默认值。
+    max_corrections = stage_correction_limit(max_corrections)
+    rejected_records = []
     for correction in range(max_corrections + 1):
         if current():
             current().check()
+        if correction:
+            # 每次纠错都是一次额外模型请求，发送前先确认阶段窗口还留有额度。
+            remaining = stage_remaining_seconds()
+            if remaining is not None and remaining <= 0:
+                raise _corrections_exhausted(rejected_records, exhausted_by="stage_budget")
         with output_schema({"name": contract.__name__, "schema": contract.model_json_schema()}):
             response = call(prompt)
         text = response if isinstance(response, str) else getattr(response, "text", None)
@@ -295,9 +320,10 @@ def generate_object(prompt, call, contract, *, validate=None, max_corrections=10
                 issues = [{"type": type(error).__name__, "message": str(error)[:500]}]
             trace("model.output", "schema_rejected", parameters={"contract": contract.__name__},
                   attempt=correction, fault=rejected, decision="regenerate" if correction < max_corrections else "stop")
+            rejected_records.append({"contract": contract.__name__, "attempt": correction,
+                                     "issues": issues, "cause": error_info(rejected)})
             if correction == max_corrections:
-                raise Fault("schema_invalid", "模型输出未通过校验，纠错次数已用尽", category="validation",
-                            next_action="检查输入与输出契约，补充信息后重试", causes=[error_info(rejected)]) from None
+                raise _corrections_exhausted(rejected_records, exhausted_by="correction_limit") from None
             # Error fields do not echo invalid raw values; original task remains the source of truth.
             prompt = original + "\n服务端校验未通过。保持原任务不变，修正以下错误后重新返回完整 JSON：\n" + json.dumps(issues, ensure_ascii=False)
             continue

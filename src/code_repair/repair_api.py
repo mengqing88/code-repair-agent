@@ -552,6 +552,19 @@ class TaskStore(ProgressStore):
         self._write(db, task)
 
 
+def stage_policy_for(task):
+    """读取任务冻结的阶段预算策略；旧任务没有快照时返回 None，保持原有行为。"""
+    from code_repair.stage_budget import policy_from_dict
+
+    snapshot = task["config"].get("stage_budget_snapshot")
+    if snapshot is None:
+        return None
+    try:
+        return policy_from_dict(snapshot)
+    except (KeyError, TypeError, ValueError):
+        raise Fault("configuration_changed", "冻结的阶段预算策略已损坏，已拒绝执行", category="validation") from None
+
+
 def reconcile_review(task, root):
     """Query the recorded effect and target database before deciding an interrupted review's outcome."""
     review = task.get("review")
@@ -1522,7 +1535,8 @@ class RepairRunner:
                 trace_path=self.store.root / "tasks" / task_id / "trace.jsonl",
                 circuit_path=self.store.root / "circuits.sqlite3",
                 max_tokens=task["state"]["remaining_budget"]["tokens"],
-                max_cost=task["state"]["remaining_budget"]["cost"]) as context:
+                max_cost=task["state"]["remaining_budget"]["cost"],
+                stage_policy=stage_policy_for(task)) as context:
             prior = task["state"].get("accounting", {})
             context.prior_accounting = prior
             context.cost_known = prior.get("cost_complete", True)
@@ -1628,7 +1642,8 @@ class RepairRunner:
                 trace_path=self.store.root / "tasks" / task_id / "trace.jsonl",
                 circuit_path=self.store.root / "circuits.sqlite3",
                 max_tokens=task["state"]["remaining_budget"]["tokens"],
-                max_cost=task["state"]["remaining_budget"]["cost"]) as context:
+                max_cost=task["state"]["remaining_budget"]["cost"],
+                stage_policy=stage_policy_for(task)) as context:
             self.configure_context(task, context, run_id)
             try:
                 self.store.account(task, context)

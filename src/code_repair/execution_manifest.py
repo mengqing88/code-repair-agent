@@ -210,6 +210,55 @@ def snapshot_knowledge(knowledge, destination):
         incoming.close()
 
 
+def _stage_budget_snapshot(task):
+    """冻结任务的阶段预算策略；总时间预算取自任务自身配置，不改动任何默认值。
+
+    未显式配置阶段策略时按总时间推导默认比例，保证同一任务恢复执行时使用同一套
+    阶段上限；策略只收紧单个阶段的占用与输出，不修改用户设定的总时间、Token 与修复次数。
+    """
+    from code_repair.stage_budget import build_policy
+    config = task["config"]
+    overrides = config.get("stage_budget")
+    if overrides is not None and not isinstance(overrides, dict):
+        raise Fault("stage_budget_invalid", "阶段预算覆盖必须是字典", category="configuration")
+    # 总时间在冻结时写死：之后 remaining_budget.seconds 会随执行递减，
+    # 若按当前剩余时间重建，任何一次校验都会与冻结快照不一致。
+    total = float(config.get("runtime_seconds") or task["state"]["remaining_budget"]["seconds"])
+    config["runtime_seconds"] = total
+    try:
+        policy = build_policy(total, overrides)
+    except ValueError as error:
+        raise Fault("stage_budget_invalid", f"阶段预算配置无效：{error}", category="configuration") from None
+    snapshot = json.loads(json.dumps(policy.to_dict(), ensure_ascii=False))
+    config["stage_budget_snapshot"] = snapshot
+    return snapshot
+
+
+def verify_stage_budget(task, manifest):
+    """清单里的阶段策略必须与任务可用配置一致，否则拒绝继续执行。"""
+    frozen = manifest.get("stage_budget")
+    if frozen is None:
+        return None
+    from code_repair.stage_budget import build_policy, policy_from_dict
+    try:
+        policy = policy_from_dict(frozen)
+    except (KeyError, TypeError, ValueError):
+        raise Fault("configuration_changed", "冻结的阶段预算策略已损坏", category="validation") from None
+    if (task["config"].get("stage_budget_snapshot") is not None
+            and task["config"]["stage_budget_snapshot"] != frozen):
+        raise Fault("configuration_changed", "阶段预算策略与冻结清单不一致", category="validation")
+    configured = task["config"].get("stage_budget")
+    # 用清单冻结的总时间重建，而不是当前剩余时间；剩余时间会随执行递减。
+    total = float(task["config"].get("runtime_seconds") or policy.total_seconds)
+    try:
+        rebuilt = build_policy(total, configured)
+    except ValueError:
+        raise Fault("configuration_changed", "任务阶段预算配置已失效", category="validation") from None
+    if rebuilt.to_dict() != policy.to_dict():
+        raise Fault("configuration_changed", "阶段预算策略与当前配置不一致", category="validation")
+    return policy
+
+
 def freeze(task, directory, request, knowledge):
     from code_repair.repair_tools import TOOL_DEFINITIONS
     from code_repair.recovery_store import WORKFLOW_VERSION
@@ -284,6 +333,7 @@ def freeze(task, directory, request, knowledge):
                  "execution_commands": {key: task["config"].get(key, "auto" if key == "language" else [])
                      for key in ("language", "test_command", "reproduce_command", "regression_command")},
                  "deployment_mode": task["config"].get("deployment_mode", "local")},
+        "stage_budget": _stage_budget_snapshot(task),
         "evidence": {"trace": "trace.jsonl", "index": "computed_from_trace_and_artifacts",
                      "tool_contract": "mcp-tools.snapshot.json"}}
     manifest["task"]["persistence"] = {key: task["config"].get(key) for key in
@@ -355,6 +405,7 @@ def verify(task, directory, *, runtime=False):
         raise Fault("configuration_changed", "任务身份与冻结清单不一致", category="validation")
     if protect_input(task["state"].get("original_report")) != manifest["task"].get("initial_state", {}).get("original_report"):
         raise Fault("configuration_changed", "任务原始缺陷描述与冻结清单不一致", category="validation")
+    verify_stage_budget(task, manifest)
     # Optional operator-managed execution profile. Legacy tasks without one keep
     # their original verification path; no dependency is installed here.
     profile_path = task["config"].get("execution_profile_path")

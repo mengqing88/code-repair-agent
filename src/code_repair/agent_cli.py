@@ -415,6 +415,8 @@ def _run_repair_workflow_scoped(args, source, error_report, project_root):
         "cli_knowledge_backend": "postgres" if postgres_knowledge_base is not None else "sqlite",
         "effect_keys": {name: uuid4().hex for name in ("apply_patch", "save_case", "reject_patch")}},
         "execution": "queued", "review": None, "source_label": "CLI"}
+    # CLI 的总时间沿用原有默认值，只在清单里冻结阶段级上限，便于复跑时对照。
+    task["config"]["runtime_seconds"] = DEFAULT_MAX_RUNTIME_SECONDS
     if postgres_knowledge_base is not None:
         from psycopg.conninfo import conninfo_to_dict
         from code_repair.resilience import digest
@@ -444,6 +446,9 @@ def _run_repair_workflow_scoped(args, source, error_report, project_root):
     runner.store.put(task)
     callbacks = {name: getattr(context, name) for name in ("before_node", "after_node", "on_account", "on_request", "on_code_execution")}
     runner.configure_context(task, context, run_id)
+    from code_repair.repair_api import stage_policy_for
+    # 阶段上限来自本次冻结清单；总时间仍是原来的 execution_scope 默认值。
+    context.stage_policy = stage_policy_for(task)
     # invoke() 执行编译后的 LangGraph；返回值包含每个节点写回的最终状态快照。
     try:
         with task_configuration(task, directory):

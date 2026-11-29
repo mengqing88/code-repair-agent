@@ -10,7 +10,8 @@ from pydantic import Field
 from code_repair.input_protection import protect_input
 from code_repair.llm_client import ask_model_with_usage
 from code_repair.model_contracts import Contract, generate_object
-from code_repair.resilience import Fault, run_process, trace
+from code_repair.resilience import Fault, run_process, stage_window, trace
+from code_repair.stage_budget import STAGE_REVIEW
 
 
 ASPECTS = {"boundary_inputs", "behavior_compatibility", "patch_risk"}
@@ -81,6 +82,12 @@ def static_findings(before, after, path):
 
 
 def review_patch(state, toolbox, model_call=None):
+    # 审查使用自己的阶段窗口；前序阶段不能通过重试占用这里的预注册时间。
+    with stage_window(STAGE_REVIEW):
+        return _review_patch(state, toolbox, model_call)
+
+
+def _review_patch(state, toolbox, model_call=None):
     from code_repair.repair_tools import _check_patch_scope, _workspace_path
     patch = state.get("patch_diff") or ""
     if hashlib.sha256(patch.encode()).hexdigest() != state.get("patch_hash"):

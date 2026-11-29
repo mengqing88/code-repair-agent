@@ -133,6 +133,10 @@ class Execution:
     active_request: str | None = None
     run_id: str = field(default_factory=lambda: uuid4().hex)
     workflow_ended: bool = False
+    # 后序阶段预注册的保留窗口；总预算不变，只是不允许当前阶段提前用掉这部分时间。
+    reserved_seconds: float = 0.0
+    stage_policy: object | None = None
+    stages_started: dict = field(default_factory=dict)
 
     def __post_init__(self):
         self.started = self.clock()
@@ -152,10 +156,109 @@ class Execution:
 _current: ContextVar[Execution | None] = ContextVar("repair_execution", default=None)
 _schema: ContextVar[dict | None] = ContextVar("repair_output_schema", default=None)
 _output_token_limit: ContextVar[int | None] = ContextVar("repair_output_token_limit", default=None)
+_stage: ContextVar["StageWindow | None"] = ContextVar("repair_stage_window", default=None)
+
+
+@contextmanager
+def null_stage_scope():
+    """没有阶段策略时的空窗口，让调用方代码保持同一种写法。"""
+    yield None
+
+
+@dataclass
+class StageWindow:
+    """一个阶段自己的占用窗口；不改变任务总预算，只限制本阶段还能用到多少。"""
+
+    name: str
+    max_seconds: float
+    max_output_tokens: int
+    max_corrections: int
+    reserved_seconds: float = 0.0
+    clock: Callable = time.monotonic
+    started: float = field(init=False)
+    requests: int = 0
+    corrections: int = 0
+
+    def __post_init__(self):
+        self.started = self.clock()
+
+    def elapsed(self):
+        return self.clock() - self.started
+
+    def remaining(self):
+        return max(0.0, self.max_seconds - self.elapsed())
+
+    def note_request(self):
+        self.requests += 1
+
+    def note_correction(self):
+        self.corrections += 1
 
 
 def current():
     return _current.get()
+
+
+def current_stage():
+    return _stage.get()
+
+
+@contextmanager
+def stage_scope(name, max_seconds, max_output_tokens, max_corrections, *, reserved_seconds=0.0):
+    """进入一个阶段；嵌套时只保留最内层阶段，避免预算交叉放大。"""
+    context = current()
+    window = StageWindow(name=name, max_seconds=max(0.001, float(max_seconds)),
+                         max_output_tokens=int(max_output_tokens), max_corrections=int(max_corrections),
+                         reserved_seconds=float(reserved_seconds),
+                         clock=context.clock if context is not None else time.monotonic)
+    token = _stage.set(window)
+    try:
+        yield window
+    finally:
+        _stage.reset(token)
+
+
+def stage_remaining_seconds():
+    """当前阶段还能用多久；同时受阶段窗口和任务总预算约束，取两者较小值。"""
+    window = current_stage()
+    if window is None:
+        return None
+    remaining = window.remaining()
+    context = current()
+    if context is not None:
+        # 阶段时间不能让任务总预算透支，也不能吃掉后序阶段的保留窗口。
+        remaining = min(remaining, max(0.0, context.remaining() - context.reserved_seconds))
+    return remaining
+
+
+def stage_output_token_limit():
+    window = current_stage()
+    return None if window is None else window.max_output_tokens
+
+
+def stage_correction_limit(default):
+    """阶段纠错上限；没有阶段窗口时沿用调用方原有的默认值。"""
+    window = current_stage()
+    return default if window is None else min(default, window.max_corrections)
+
+
+def stage_window(name):
+    """按任务冻结的阶段策略进入一个阶段；没有策略时不设阶段上限，保持原有行为。"""
+    from code_repair.stage_budget import reserved_for
+
+    context = current()
+    policy = getattr(context, "stage_policy", None) if context is not None else None
+    budget = policy.stage(name) if policy is not None else None
+    if budget is None:
+        return null_stage_scope()
+    started = getattr(context, "stages_started", None)
+    if started is not None:
+        started[name] = True
+    reserve = reserved_for(policy, name, started)
+    if context is not None:
+        context.reserved_seconds = reserve
+    return stage_scope(name, budget.max_seconds, budget.max_output_tokens, budget.max_corrections,
+                       reserved_seconds=reserve)
 
 
 @contextmanager
@@ -203,8 +306,32 @@ def bounded_timeout(limit):
     ctx = current()
     if ctx:
         ctx.check()
-        return max(0.001, min(limit, ctx.remaining()))
+        stage = stage_remaining_seconds()
+        if stage is not None and stage <= 0:
+            raise budget_fault("当前阶段时间预算已耗尽，未继续发送模型请求", code="deadline_exceeded")
+        remaining = ctx.remaining() if stage is None else min(ctx.remaining(), stage)
+        return max(0.001, min(limit, remaining))
     return limit
+
+
+def stage_before_request(reserved_seconds=None):
+    """发送模型请求前的阶段闸门；超时即停止，不再多发一次请求。
+
+    reserved_seconds 是本阶段必须让给后序阶段的保留窗口；传入时本阶段不能用掉它。
+    """
+    context = current()
+    if context is not None:
+        context.check()
+    window = current_stage()
+    if window is None:
+        return
+    remaining = stage_remaining_seconds()
+    if remaining is not None and remaining <= 0:
+        raise budget_fault("当前阶段时间预算已耗尽，未发送模型请求", code="deadline_exceeded")
+    reserve = float(reserved_seconds if reserved_seconds is not None else window.reserved_seconds)
+    if context is not None and reserve > 0 and context.remaining() - reserve <= 0:
+        raise budget_fault("剩余时间需保留给后续验证阶段，当前阶段停止发送请求", code="deadline_exceeded")
+    window.note_request()
 
 
 def trace(operation, event, *, parameters=None, call_id=None, attempt=0, elapsed=0,

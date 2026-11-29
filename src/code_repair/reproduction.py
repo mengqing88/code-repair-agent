@@ -22,6 +22,8 @@ from code_repair.llm_client import ask_model, ask_model_with_usage
 from code_repair.input_protection import sensitive_path, protect_input
 from code_repair.model_contracts import (generate_object, ReproductionPlan, FixedCommandReproductionPlan,
                              ReproductionComparison)
+from code_repair.resilience import stage_window
+from code_repair.stage_budget import STAGE_REPRODUCTION
 from code_repair.docker_executor import BindMount, get_execution_backend, run_execution
 from code_repair.resilience import Fault, error_info, run_process, trace
 from code_repair.language_support import default_code_filename, detect_language, is_code_path, normalize_language
@@ -373,6 +375,19 @@ def reproduce(
     reproduce_command: tuple[str, ...] | None = None,
 ) -> dict[str, object]:
     """按报告补全步骤并尝试复现；非 Python 代码通过固定命令运行。"""
+    # 复现核对使用自己的阶段窗口，不占用后续定向测试与审查的预注册时间。
+    with stage_window(STAGE_REPRODUCTION):
+        return _reproduce(source, error_report, code_text, work_root, model_call, timeout, execution_backend,
+                          clarifications, task_id, language, reproduce_command)
+
+
+def _reproduce(
+    source: dict[str, object], error_report: str, code_text: str | None = None,
+    work_root: Path = Path("work"), model_call: Callable[[str], str] | None = None, timeout: float = 10,
+    execution_backend: str | None = None, clarifications: list[str] | None = None,
+    task_id: str | None = None, language: str | None = None,
+    reproduce_command: tuple[str, ...] | None = None,
+) -> dict[str, object]:
     # call：实际使用的模型函数；测试可替换为本地模拟函数，避免访问真实服务。
     call = model_call if model_call is not None else ask_model
     # root：Path.resolve() 返回工作目录的绝对规范路径；方法本身不会创建该目录。

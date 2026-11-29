@@ -24,7 +24,8 @@ from code_repair.chat_completions import api_style, schema_mode, chat_request, r
 # OpenAI：兼容接口客户端；其他三个类分别表示连接失败、HTTP 错误和请求超时。
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 from code_repair.resilience import (Fault, bounded_timeout, call_with_retry, charge_usage, current,
-                        retry_after_seconds, schema_context, output_token_limit, error_info, traced_call, trace)
+                        retry_after_seconds, schema_context, output_token_limit, error_info, traced_call, trace,
+                        stage_before_request, stage_output_token_limit)
 
 
 DEFAULT_MAX_OUTPUT_TOKENS = 40_960
@@ -83,7 +84,11 @@ def limit_request_budget(request, settings, *, force_compaction=False):
         context.check()
     estimate = lambda candidate, **kwargs: _estimate_input_tokens(_wire_request(candidate, settings), **kwargs)
     request, policy, input_ceiling = fit_request_context(request, settings, estimate, force=force_compaction)
+    # 阶段策略只能收紧输出上限：先取阶段上限，再与调用方显式上限取更小值。
+    stage_limit = stage_output_token_limit()
     requested_output_limit = output_token_limit() or DEFAULT_MAX_OUTPUT_TOKENS
+    if stage_limit is not None:
+        requested_output_limit = min(requested_output_limit, stage_limit)
     window_output_limit = min(DEFAULT_MAX_OUTPUT_TOKENS, requested_output_limit, policy.window - input_ceiling)
     if force_compaction:
         window_output_limit = min(window_output_limit, policy.reserve)
@@ -140,6 +145,8 @@ def _send_context_request(client, request, settings, recovery, *, timeout=60.0):
     """One context correction per logical model request, independent of network retries."""
     deadline = time.monotonic() + timeout
     while True:
+        # 阶段闸门放在循环内：每次真正发送前都重新判定，阶段耗尽时不再多发请求。
+        stage_before_request()
         prepared = limit_request_budget(request, settings, force_compaction=recovery["forced"])
         if recovery.get("rejected") is not None:
             previous = recovery.pop("rejected")

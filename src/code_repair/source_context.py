@@ -10,7 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from code_repair.input_protection import protect_input
 from code_repair.model_contracts import parse_object
-from code_repair.resilience import Fault, current, output_schema, trace
+from code_repair.resilience import Fault, current, output_schema, stage_remaining_seconds, stage_window, trace
+from code_repair.stage_budget import STAGE_SOURCE_SUMMARY
 
 
 SOURCE_SUMMARY_THRESHOLD_CHARS = 16_000
@@ -132,6 +133,21 @@ def compress_source_context(
     remaining_budget: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
     """Keep the most relevant source verbatim and summarize a small, hashed remainder."""
+    # 源码摘要是一个独立阶段：它的输出上限和耗时都不应挤占复现、测试与审查的窗口。
+    with stage_window(STAGE_SOURCE_SUMMARY):
+        return _compress_source_context(sources, query, summarize_call=summarize_call,
+                                        summaries_allowed=summaries_allowed,
+                                        remaining_budget=remaining_budget)
+
+
+def _compress_source_context(
+    sources: Sequence[Mapping[str, object]],
+    query: str,
+    *,
+    summarize_call: Callable[[str], object] | None,
+    summaries_allowed: bool = True,
+    remaining_budget: Mapping[str, object] | None = None,
+) -> tuple[dict[str, object], dict[str, object]]:
     chunks = _source_chunks(sources, query)
     ranked = sorted(chunks, key=lambda item: (-int(item["score"]), int(item["order"])))
     direct_ids: set[str] = set()
@@ -182,6 +198,9 @@ def compress_source_context(
                 if context.max_tokens is not None:
                     available = min(available, context.max_tokens - context.tokens)
                 seconds = min(seconds, context.remaining())
+            stage_seconds = stage_remaining_seconds()
+            if stage_seconds is not None:
+                seconds = min(seconds, stage_seconds)
             if available < input_bound + SOURCE_SUMMARY_OUTPUT_TOKENS + 4096 or seconds < 10:
                 summary_status = "budget_skipped"
                 raise _SkipSummary()
