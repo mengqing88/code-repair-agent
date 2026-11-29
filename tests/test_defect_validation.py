@@ -17,8 +17,8 @@ from code_repair.resilience import Fault
 
 
 @pytest.mark.parametrize("body", [
-    "def test_inner():\n    assert False",
-    "import pytest\ndef test_inner():\n    with pytest.raises(ValueError):\n        int('bad')",
+    "@pytest.mark.parametrize('x', [1])\ndef test_inner(x):\n    assert x == 1",
+    "import pytest\ndef test_inner(tmp_path):\n    with pytest.raises(ValueError):\n        int('bad')",
     "async def test_inner():\n    assert False",
 ])
 def test_nested_definitions_require_regeneration(body):
@@ -37,7 +37,7 @@ def test_nested_definitions_require_regeneration(body):
 def test_nested_definition_never_accepted_after_corrections_exhausted():
     with pytest.raises(Fault) as error:
         generate_regression_test("返回值应为 2", {}, model_call=lambda _: json.dumps({
-            "test_body": "def test_inner():\n    assert False", "question": "",
+            "test_body": "def test_inner(tmp_path):\n    assert False", "question": "",
             "clarification_required": False, "clarification_reasons": []}))
     assert error.value.code == "schema_invalid"
 

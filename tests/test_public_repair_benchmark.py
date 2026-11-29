@@ -1,5 +1,6 @@
 from dataclasses import replace
 from io import BytesIO
+import json
 import subprocess
 from zipfile import ZipFile
 
@@ -83,6 +84,110 @@ def test_candidate_is_scored_on_a_copy_only_after_admission(tmp_path, monkeypatc
     assert result["diff_sha256"] == benchmark.sha256(candidate.read_bytes())
     assert result["workflow_evaluated"] is result["reviewable"] is False
     assert original.read_text(encoding="utf-8") == "answer = 1\n"
+
+
+def test_source_scale_counts_only_admitted_python_sources(tmp_path):
+    snapshot = tmp_path / "snapshot"
+    (snapshot / "src" / "pkg").mkdir(parents=True)
+    (snapshot / "src" / "pkg" / "core.py").write_text("value = 1\n\n# comment\n", encoding="utf-8")
+    (snapshot / "src" / "ignored.txt").write_text("not python\n", encoding="utf-8")
+    (snapshot / "tests").mkdir()
+    (snapshot / "tests" / "test_core.py").write_text("assert True\n", encoding="utf-8")
+    (snapshot / "LICENSE").write_text("license", encoding="utf-8")
+
+    scale = benchmark.source_scale(snapshot)
+
+    assert scale["file_count"] == 1
+    assert scale["physical_lines"] == 3
+    assert scale["nonblank_lines"] == 2
+    assert scale["tier"] == "small"
+    assert scale["rule"] == benchmark.SCALE_RULE
+    assert benchmark.source_scale(snapshot)["fingerprint_sha256"] == scale["fingerprint_sha256"]
+    (snapshot / "src" / "pkg" / "core.py").write_text("value = 2\n\n# comment\n", encoding="utf-8")
+    assert benchmark.source_scale(snapshot)["fingerprint_sha256"] != scale["fingerprint_sha256"]
+
+
+@pytest.mark.parametrize(("files", "lines", "expected"), [
+    (17, 12_674, "small"),
+    (99, 50_000, "small"),
+    (100, 9_999, "small"),
+    (100, 10_000, "medium"),
+    (499, 50_000, "medium"),
+    (500, 49_999, "medium"),
+    (500, 50_000, "large"),
+])
+def test_scale_tier_requires_both_file_and_line_thresholds(files, lines, expected):
+    assert benchmark.scale_tier(files, lines) == expected
+
+
+@pytest.mark.parametrize(("categories", "stage", "consistent", "category"), [
+    (["reproduced", "reproduced"], "baseline", True, "reproduced"),
+    (["reproduced", "not_reproduced"], "baseline", False, "not_reproduced"),
+    (["reference_passed", "probe_or_infrastructure_failure"], "reference", False,
+     "probe_or_infrastructure_failure"),
+    (["reference_passed", "reference_passed"], "reference", True, "reference_passed"),
+])
+def test_repeat_stage_admits_only_when_every_probe_agrees(tmp_path, monkeypatch, categories, stage,
+                                                          consistent, category):
+    results = iter(categories)
+    monkeypatch.setattr(benchmark, "probe", lambda source, oracle, observed: {"category": next(results)})
+
+    observed = benchmark.repeat_stage(tmp_path, tmp_path / "oracle.py", stage, 2)
+
+    assert observed["consistent"] is consistent
+    assert observed["category"] == category
+    assert observed["expected_category"] == benchmark.STAGE_EXPECTED[stage]
+    assert [run["category"] for run in observed["runs"]] == categories
+    assert observed["upstream_full_suite_run"] is False
+
+
+def _fake_snapshot(case, version, destination):
+    source = destination / "src" / "sample.py"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("value = 1\n", encoding="utf-8")
+
+
+def test_run_records_scale_and_repeats_and_blocks_inconsistent_admission(tmp_path, monkeypatch):
+    monkeypatch.setattr(benchmark, "snapshot", _fake_snapshot)
+    outcomes = {"baseline": ["reproduced", "reproduced"],
+                "reference": ["reference_passed", "reference_passed"]}
+    calls = []
+
+    def observe(source, oracle, stage):
+        calls.append(stage)
+        return {"category": outcomes[stage].pop(0)}
+
+    monkeypatch.setattr(benchmark, "probe", observe)
+
+    output = tmp_path / "admitted"
+    assert benchmark.run(output, ["attrs-1513"]) is True
+    report = json.loads((output / "report.json").read_text(encoding="utf-8"))
+    case = report["cases"]["attrs-1513"]
+    assert case["admitted"] is True
+    assert case["scale_tier"] == "small"
+    assert case["scale"]["baseline"]["file_count"] == 1
+    assert case["stages"]["baseline"]["repeats"] == 2
+    assert case["stages"]["baseline"]["consistent"] is True
+    assert case["stages"]["baseline"]["preparation_seconds"] >= 0
+    assert case["resource_peak"]["observed"] is False
+    assert report["repeat_policy"]["repeats"] == 2
+    assert calls.count("baseline") == calls.count("reference") == 2
+
+    outcomes.update(baseline=["reproduced", "not_reproduced"],
+                    reference=["reference_passed", "reference_passed"])
+    blocked = tmp_path / "blocked"
+    assert benchmark.run(blocked, ["attrs-1513"]) is False
+    blocked_case = json.loads(
+        (blocked / "report.json").read_text(encoding="utf-8"))["cases"]["attrs-1513"]
+    assert blocked_case["admitted"] is False
+    assert blocked_case["stages"]["baseline"]["consistent"] is False
+    assert blocked_case["candidate"]["category"] == "candidate_not_provided"
+
+
+def test_run_rejects_admission_with_fewer_than_two_repeats(tmp_path):
+    with pytest.raises(ValueError, match="at least 2 repeats"):
+        benchmark.run(tmp_path / "unused", ["attrs-1513"], repeats=1)
+    assert not (tmp_path / "unused").exists()
 
 
 def test_snapshot_keeps_only_python_sources_and_license(tmp_path, monkeypatch):

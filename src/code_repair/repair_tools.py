@@ -1111,6 +1111,18 @@ def collect_configured_test_files(workspace_root: Path, test_targets: Sequence[s
     return tuple(sorted(found))
 
 
+def attach_test_evidence(result, report_path, frozen_targets=()):
+    """Attach execution evidence; incomplete evidence must not auto-release a candidate."""
+    from code_repair.native_regression import junit_evidence
+    evidence = junit_evidence(report_path, frozen_targets)
+    result["test_evidence"] = evidence
+    if not evidence["evidence_complete"]:
+        result["raw_passed"] = result.get("passed")
+        result["passed"] = False
+        result["evidence_gap"] = evidence["gaps"]
+    return result
+
+
 def run_tests(
     *,
     workspace_root: Path,
@@ -1123,6 +1135,7 @@ def run_tests(
     protected_test_files: Sequence[str] = (),
     test_command: Sequence[str] | str | None = None,
     language: str = "python",
+    evidence_report: str | None = None,
 ) -> dict[str, object]:
     """在隔离工作区中运行固定测试命令；默认 Python 任务使用 pytest。"""
     from code_repair.language_support import normalize_language
@@ -1152,6 +1165,8 @@ def run_tests(
         report = _workspace_path(root, junit_report, must_exist=False)
         report_target = f"/workspace/{report.relative_to(root).as_posix()}" if backend == "docker" else str(report)
         command.append(f"--junitxml={report_target}")
+    evidence_path = (_workspace_path(root, evidence_report, must_exist=False)
+                     if evidence_report is not None else None)
     test_env = os.environ.copy()
     for name in (
         "API_KEY", "CHAT_API_KEY", "EMBEDDING_API_KEY", "BASE_URL",
@@ -1180,7 +1195,7 @@ def run_tests(
         except subprocess.TimeoutExpired as error:
             stdout, stdout_truncated = read_output(stdout_stream)
             stderr, stderr_truncated = read_output(stderr_stream)
-            return {
+            result = {
                 "command": command,
                 "return_code": None,
                 "passed": False,
@@ -1190,6 +1205,9 @@ def run_tests(
                 "truncated": stdout_truncated or stderr_truncated,
                 "error_info": error_info(error, operation="tests.run"),
             }
+            if evidence_path is not None:
+                attach_test_evidence(result, evidence_path, test_targets)
+            return result
         stdout, stdout_truncated = read_output(stdout_stream)
         stderr, stderr_truncated = read_output(stderr_stream)
     result = {
@@ -1208,6 +1226,8 @@ def run_tests(
         result["error_info"] = error_info(Fault(code, message, category="business" if completed.returncode == 1 else "execution",
             next_action="查看测试日志并修复失败用例" if completed.returncode == 1 else "检查测试目标、依赖、配置和运行环境"),
             operation="tests.run", details={"return_code": completed.returncode})
+    if evidence_path is not None:
+        attach_test_evidence(result, evidence_path, test_targets)
     return result
 
 
@@ -1598,6 +1618,7 @@ class RepairToolbox:
                 test_targets=(test_file.relative_to(root).as_posix(),),
                 timeout_seconds=self.test_timeout_seconds if timeout_seconds is None else timeout_seconds,
                 junit_report=junit_file.relative_to(root).as_posix(),
+                evidence_report=junit_file.relative_to(root).as_posix(),
                 execution_backend=self.execution_backend,
                 task_id=self.task_id,
             )
@@ -1619,6 +1640,8 @@ class RepairToolbox:
             except (OSError, ET.ParseError) as error:
                 valid = False
                 result["report_error"] = error_info(error, operation="tests.junit.read")
+            if not (result.get("test_evidence") or {}).get("evidence_complete"):
+                valid = False
             result["valid"] = valid
             result["passed"] = bool(valid and result["passed"])
             if not valid and not result.get("report_error"):

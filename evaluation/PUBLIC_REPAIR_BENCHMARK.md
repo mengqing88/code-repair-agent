@@ -31,3 +31,20 @@ docker pull python@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c
 报告独立记录 `candidate_not_provided`（未给补丁）、`invalid_patch`（读取、格式、范围或应用检查失败）、`candidate_failed`（探针报告缺陷/契约失败）、`probe_or_infrastructure_failure`（包括未准入、超时、导入异常或无法确认探针完成）和 `candidate_passed`。通过要求探针完整执行断言、输出完成标记且退出码为 0；命令仅在所有选中任务均准入且所有已提供的候选均通过时返回 0。报告绑定输入 diff 的原始字节哈希、修改路径和探针结果，可区分补丁应用成功与缺陷修复成功。
 
 本机用两份固定参考 diff 验证，两题均为 `candidate_passed`；另一个可应用但未修复 Click 缺陷的 diff 被判为 `candidate_failed`。这些是评分器对照，不是 Agent 生成结果。评分只证明本次独立探针观察到了约定行为；候选与探针在同一容器进程中执行，完成标记不是防恶意伪造的证明。未运行修复工作流、上游全量测试或人工审核，`workflow_evaluated=false`、`reviewable=false`。
+
+## 规模分层准入登记（2026-11-29，E01 部分交付）
+
+**冻结口径**：只统计准入快照内 `src/` 下的 `.py` 文件，UTF-8 解码时替换非法字节，行数按 `splitlines()` 的物理行计（含空行与注释），非空行要求 `line.strip()` 非空；结果附逐文件内容哈希组成的 `fingerprint_sha256`。文件数与物理行数必须**同时**达到该分层阈值：中型 ≥100 文件且 ≥10,000 行，大型 ≥500 文件且 ≥50,000 行。`tests/`、许可证与非 Python 文件不计入；本口径不是上游全仓库规模。
+
+**重复准入**：`--repeat` 默认 2（可设 2–5），基线与参考版各重复相同次数的独立探针，只有每次结论都分别为 `reproduced` / `reference_passed` 才把 `admitted` 置真；报告逐次保留 `runs`、`consistent`、`expected_category`、`tests_in_probe=1` 和 `upstream_full_suite_run=false`。`preparation_seconds` / `stage_seconds` 只在真实运行时产生；`resource_peak.observed=false` 明确表示本运行器没有采集容器 CPU/内存峰值，不能用零值代替。最小探针通过不等于上游全量测试通过。
+
+**现有两题实测**（对 `work/public-repair-benchmark-20261119/agent-input/*` 与 `work/public-repair-benchmark-final-20261119/agent-input/*` 用 `source_scale()` 实际统计，两份独立目录指纹一致）：
+
+| 任务 | 纳管 `.py` 文件 | 物理行 | 非空行 | 分层 | 指纹前缀 |
+| --- | --- | --- | --- | --- | --- |
+| `click-3805` | 17 | 12,674 | 10,292 | `small` | `da599498890e` |
+| `attrs-1513` | 19 | 6,255 | 5,051 | `small` | `9d32a5408efd` |
+
+两题都**未达到中型门槛**：Click 行数够但文件数不足，attrs 两项都不足。此前 2/2 准入结论继续有效，但它只覆盖小型仓库的最小契约探针，不能作为中型或大型分层的修复证据。
+
+**本轮阻塞与未验证项**：2026-11-29 本机 `docker version` 实测返回 `failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine ... The system cannot find the file specified`，Linux Engine 未启动，因此本轮**没有**在真实 Docker 里完成任何分层的基线与参考各重复两次验收，也没有产出新的 `report.json`。GitHub codeload 的只读探测返回 200，只说明网络可达，不等于准入完成。中型、大型仓库的候选仓库与已有修复记录 Issue、许可核查、独立探针、依赖/镜像/安装与测试命令冻结、正式准入与独立审核均**未执行**；准备耗时、测试数与资源峰值也没有本轮实测值。离线单元验证见根目录 `项目现状与亮点.md` 当日变更记录。

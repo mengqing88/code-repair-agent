@@ -355,6 +355,13 @@ def verify(task, directory, *, runtime=False):
         raise Fault("configuration_changed", "任务身份与冻结清单不一致", category="validation")
     if protect_input(task["state"].get("original_report")) != manifest["task"].get("initial_state", {}).get("original_report"):
         raise Fault("configuration_changed", "任务原始缺陷描述与冻结清单不一致", category="validation")
+    # Optional operator-managed execution profile. Legacy tasks without one keep
+    # their original verification path; no dependency is installed here.
+    profile_path = task["config"].get("execution_profile_path")
+    if profile_path:
+        from code_repair.execution_profile import bind_profile, load_profile
+        profile, profile_sha = load_profile(Path(profile_path))
+        bind_profile(profile, task["config"], manifest, profile_sha)
     return manifest
 
 

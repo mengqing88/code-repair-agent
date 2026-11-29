@@ -8,6 +8,7 @@ import json
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
+import time
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -52,8 +53,78 @@ CASES = {
 }
 
 
+# Frozen scale rule for tier admission. Only the sources actually admitted into
+# the snapshot are counted; file count and physical lines must BOTH reach a tier.
+SCALE_RULE = (
+    "files under src/ ending in .py, decoded as UTF-8 with replacement; "
+    "physical_lines from splitlines(), nonblank_lines require line.strip(); "
+    "a tier requires both its file-count and physical-line thresholds"
+)
+MEDIUM_MIN_FILES, MEDIUM_MIN_LINES = 100, 10_000
+LARGE_MIN_FILES, LARGE_MIN_LINES = 500, 50_000
+DEFAULT_REPEATS = 2
+STAGE_EXPECTED = {"baseline": "reproduced", "reference": "reference_passed"}
+
+
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def scale_tier(file_count, physical_lines):
+    """Classify admitted source scale; one satisfied threshold is not enough."""
+    if file_count >= LARGE_MIN_FILES and physical_lines >= LARGE_MIN_LINES:
+        return "large"
+    if file_count >= MEDIUM_MIN_FILES and physical_lines >= MEDIUM_MIN_LINES:
+        return "medium"
+    return "small"
+
+
+def source_scale(directory):
+    """Measure exactly the snapshot handed to the probe, with a frozen fingerprint."""
+    root = directory / "src"
+    entries = []
+    for path in sorted(root.rglob("*.py")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        data = path.read_bytes()
+        lines = data.decode("utf-8", "replace").splitlines()
+        entries.append({
+            "path": path.relative_to(directory).as_posix(),
+            "physical_lines": len(lines),
+            "nonblank_lines": sum(1 for line in lines if line.strip()),
+            "bytes": len(data),
+            "sha256": sha256(data),
+        })
+    fingerprint = sha256("\n".join(
+        f"{item['path']}:{item['physical_lines']}:{item['sha256']}" for item in entries
+    ).encode("utf-8"))
+    file_count = len(entries)
+    physical_lines = sum(item["physical_lines"] for item in entries)
+    return {
+        "rule": SCALE_RULE,
+        "file_count": file_count,
+        "physical_lines": physical_lines,
+        "nonblank_lines": sum(item["nonblank_lines"] for item in entries),
+        "bytes": sum(item["bytes"] for item in entries),
+        "fingerprint_sha256": fingerprint,
+        "tier": scale_tier(file_count, physical_lines),
+    }
+
+
+def repeat_stage(source, oracle, stage, repeats):
+    """Admission requires every repeated probe to reach the same expected conclusion."""
+    runs = [probe(source, oracle, stage) for _ in range(repeats)]
+    expected = STAGE_EXPECTED[stage]
+    consistent = all(run.get("category") == expected for run in runs)
+    return {
+        "category": runs[-1].get("category"),
+        "expected_category": expected,
+        "repeats": repeats,
+        "runs": runs,
+        "consistent": consistent,
+        "tests_in_probe": 1,
+        "upstream_full_suite_run": False,
+    }
 
 
 def snapshot(case, version, destination):
@@ -162,7 +233,9 @@ def write_json(path, record):
     path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def run(output, case_ids, candidates=None):
+def run(output, case_ids, candidates=None, repeats=DEFAULT_REPEATS):
+    if repeats < DEFAULT_REPEATS or repeats > 5:
+        raise ValueError("admission requires at least 2 repeats per stage")
     output.mkdir(parents=True)
     candidates = candidates or {}
     records = {}
@@ -171,21 +244,39 @@ def run(output, case_ids, candidates=None):
         oracle = ORACLES / f"{case_id}.py"
         baseline = output / "agent-input" / case_id
         reference = output / "grader-only" / case_id
-        record = {**asdict(case), "oracle_sha256": sha256(oracle.read_bytes()), "stages": {}, "admitted": False}
+        record = {**asdict(case), "oracle_sha256": sha256(oracle.read_bytes()), "stages": {},
+                  "scale": {}, "admitted": False,
+                  "resource_peak": {"observed": False,
+                                    "reason": "container CPU/memory peak not collected by this runner"}}
         records[case_id] = record
         for stage, version, directory in (("baseline", case.baseline, baseline), ("reference", case.reference, reference)):
+            started = time.monotonic()
             try:
                 snapshot(case, version, directory)
                 if stage == "baseline":
                     write_json(directory / "task.json", {"case_id": case_id, "error_report": case.report})
-                record["stages"][stage] = probe(directory / "src", oracle, stage)
+                prepared = round(time.monotonic() - started, 3)
+                record["scale"][stage] = source_scale(directory)
+                result = repeat_stage(directory / "src", oracle, stage, repeats)
+                result["preparation_seconds"] = prepared
+                result["stage_seconds"] = round(time.monotonic() - started, 3)
+                record["stages"][stage] = result
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
-                record["stages"][stage] = {"category": "setup_failed", "error": str(error)}
-        record["admitted"] = (record["stages"]["baseline"]["category"] == "reproduced"
-                              and record["stages"]["reference"]["category"] == "reference_passed")
+                record["stages"][stage] = {"category": "setup_failed", "error": str(error),
+                                           "repeats": repeats, "consistent": False}
+        before = record["stages"].get("baseline", {})
+        after = record["stages"].get("reference", {})
+        record["scale_tier"] = record["scale"].get("baseline", {}).get("tier", "unknown")
+        record["admitted"] = (before.get("category") == "reproduced"
+                              and before.get("consistent") is True
+                              and after.get("category") == "reference_passed"
+                              and after.get("consistent") is True)
         record["candidate"] = score_candidate(case_id, candidates.get(case_id), baseline, oracle, output,
                                                record["admitted"])
-    evidence = {"image": IMAGE, "formal_eligible": False, "agent_run": False,
+    evidence = {"image": IMAGE, "scale_rule": SCALE_RULE,
+                "repeat_policy": {"repeats": repeats,
+                                  "requires": "all baseline and reference probes agree with the expected conclusion"},
+                "formal_eligible": False, "agent_run": False,
                 "workflow_evaluated": False, "reviewable": False, "cases": records}
     write_json(output / "report.json", evidence)
     return all(record["admitted"] and record["candidate"]["category"] in
@@ -205,6 +296,8 @@ def main():
     parser.add_argument("--case", choices=CASES)
     parser.add_argument("--candidate", action="append", type=parse_candidate, default=[],
                         metavar="CASE_ID=DIFF_PATH", help="为指定公开缺陷提供 unified diff，可重复")
+    parser.add_argument("--repeat", type=int, choices=range(2, 6), default=DEFAULT_REPEATS,
+                        help="每阶段重复探针次数，默认 2；少于 2 次不得准入")
     args = parser.parse_args()
     if args.output.exists():
         parser.error("--output must be a new path")
@@ -214,7 +307,7 @@ def main():
         parser.error("同一案例只能提供一个候选补丁")
     if set(candidates) - set(case_ids):
         parser.error("候选补丁对应的案例不在本次运行范围内")
-    passed = run(args.output, case_ids, candidates)
+    passed = run(args.output, case_ids, candidates, args.repeat)
     print(args.output / "report.json")
     return 0 if passed else 1
 

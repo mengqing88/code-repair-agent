@@ -78,6 +78,55 @@ def _parse_junit(path, code):
         return {"valid": False, "collected": 0}
 
 
+def junit_evidence(path, frozen_targets=()):
+    """Describe what actually ran: discovery count, case identities, skips and failures.
+
+    A readable report alone is not evidence of execution. Gaps keep a candidate
+    from being released automatically; a known, baseline-justified skip still
+    needs an explicit human classification.
+    """
+    gaps = []
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return {"report_present": False, "discovered": 0, "executed_case_ids": [],
+                "skipped": 0, "failures": 0, "errors": 0,
+                "evidence_complete": False, "gaps": ["junit_report_unreadable"]}
+    cases = root.findall(".//testcase")
+    identities = []
+    for case in cases:
+        name = case.get("name") or ""
+        classname = case.get("classname") or ""
+        identities.append(f"{classname}#{name}" if classname else name)
+    skipped = sum(len(case.findall("skipped")) for case in cases)
+    failures = sum(len(case.findall("failure")) for case in cases)
+    errors = sum(len(case.findall("error")) for case in cases)
+    declared = root.get("tests")
+    suite = root.find(".//testsuite")
+    if declared is None and suite is not None:
+        declared = suite.get("tests")
+    discovered = int(declared) if str(declared or "").isdigit() else len(cases)
+    if discovered == 0:
+        gaps.append("no_tests_discovered")
+    if not cases or any(not identity.strip("#") for identity in identities):
+        gaps.append("testcase_identity_missing")
+    if discovered != len(cases):
+        gaps.append("discovered_count_mismatch")
+    if errors:
+        gaps.append("execution_errors_present")
+    if skipped:
+        gaps.append("unexpected_skips")
+    for target in frozen_targets:
+        filename = str(target).split("::", 1)[0].replace("\\", "/").rsplit("/", 1)[-1]
+        stem = filename.rsplit(".", 1)[0] if "." in filename else filename
+        if stem and not any(stem in identity for identity in identities):
+            gaps.append(f"frozen_target_not_executed:{stem}")
+    return {"report_present": True, "discovered": discovered,
+            "executed_case_ids": identities, "skipped": skipped,
+            "failures": failures, "errors": errors,
+            "evidence_complete": not gaps, "gaps": gaps}
+
+
 def run_native_regression(toolbox, code, timeout):
     language = normalize_language(toolbox.language)
     root = toolbox.workspace_root.resolve()

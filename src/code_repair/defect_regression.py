@@ -10,7 +10,7 @@ import textwrap
 from typing import Callable, Mapping
 
 from code_repair.llm_client import ModelCallResult, ask_model_with_usage
-from code_repair.model_contracts import generate_object, RegressionPlan
+from code_repair.model_contracts import generate_object, normalize_single_test_function, RegressionPlan
 from code_repair.execution_context import model_execution_view
 
 
@@ -58,6 +58,17 @@ def reproduction_exit_matches_test(test_code: str, execution: Mapping[str, objec
     )
 
 
+def _test_function(test_body: str) -> tuple[str, ast.Module]:
+    """构造固定名称的测试函数；合法单包装只提取函数体，形态不明交回原有纠错。
+
+    这里只解析 AST 并重新拼装源码，不会执行模型给出的原字符串；
+    后续断言、编译、受限执行和基线差分仍使用原校验路径。
+    """
+    body, _unwrapped = normalize_single_test_function(textwrap.dedent(test_body).strip())
+    function = "def test_reported_defect():\n" + textwrap.indent(body, "    ") + "\n"
+    return function, ast.parse(function)
+
+
 def generate_regression_test(
     original_report: str,
     reproduction: Mapping[str, object],
@@ -96,8 +107,7 @@ def generate_regression_test(
     def validate_test(data):
         if data["question"].strip():
             return
-        body = textwrap.dedent(data["test_body"]).strip()
-        tree = ast.parse("def test_reported_defect():\n" + textwrap.indent(body, "    ") + "\n")
+        _function, tree = _test_function(data["test_body"])
         test_function = tree.body[0]
         executable = [node for node in test_function.body if not (
             isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Import, ast.ImportFrom))
@@ -115,9 +125,7 @@ def generate_regression_test(
                                  "clarification_required": parsed["clarification_required"],
                                  "clarification_reasons": list(parsed["clarification_reasons"])}
     if not question.strip():
-        body = textwrap.dedent(body).strip()
-        function = "def test_reported_defect():\n" + textwrap.indent(body, "    ") + "\n"
-        tree = ast.parse(function)
+        function, tree = _test_function(body)
         test_function = tree.body[0]
         executable = [node for node in test_function.body if not (
             isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Import, ast.ImportFrom))

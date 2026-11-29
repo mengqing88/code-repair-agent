@@ -103,6 +103,29 @@ BudgetKind = Literal[
 ]
 
 
+# 评测层按题登记的阶段顺序。这里只定义只读契约，不改动 RepairState 的字段或
+# create_initial_state() 的默认结构，避免旧任务数据和冻结清单被追溯改写。
+StageName = Literal[
+    "environment", "reproduction", "generation", "application",
+    "differential", "full_regression", "review", "human_decision",
+]
+STAGE_ORDER: tuple[StageName, ...] = (
+    "environment", "reproduction", "generation", "application",
+    "differential", "full_regression", "review", "human_decision",
+)
+StageOutcome = Literal["passed", "failed", "unknown", "not_run"]
+
+
+class StageResult(TypedDict):
+    """一个阶段的结论；evidence 只放证据引用，不复制源码、日志或补丁原文。"""
+
+    stage: StageName
+    outcome: StageOutcome
+    evidence: list[str]
+    usage_complete: bool | None
+    failure_attribution: str | None
+
+
 class RepairState(TypedDict):
     """贯穿复现、诊断、修复和验证的共享字典；尚未产生的单个结果使用 None。"""
 

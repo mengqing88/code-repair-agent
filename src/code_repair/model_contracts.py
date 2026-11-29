@@ -1,8 +1,10 @@
 """Strict model contracts; syntax/schema corrections are distinct from transport retries."""
 from __future__ import annotations
 
+import ast
 import json
 import re
+import textwrap
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -73,6 +75,59 @@ class RegressionPlan(ClarifiableContract):
         if self.clarification_required == bool(self.test_body.strip()):
             raise ValueError("需要澄清时 test_body 必须为空；否则必须提供测试")
         return self
+
+
+class AmbiguousTestWrapper(ValueError):
+    """模型返回了测试函数外壳，但形态不属于可安全归一的受限子集。"""
+
+
+def normalize_single_test_function(text):
+    """只做 AST 识别，返回 (函数体, 是否从包装提取)；绝不执行输入字符串。
+
+    仅接受单个无参数、无装饰器、无返回注解的顶层同步 test 函数。
+    任何含糊形态抛 AmbiguousTestWrapper，交回原有有限纠错，不猜语义。
+    """
+    if not isinstance(text, str):
+        raise AmbiguousTestWrapper("测试内容必须是字符串")
+    source = textwrap.dedent(text).strip()
+    if not source:
+        raise AmbiguousTestWrapper("测试函数体为空")
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError) as error:
+        # 语法错误仍由后续 compile 给出原有诊断，不在这里吞掉。
+        raise SyntaxError(str(error)) from None
+    wrapper = (len(tree.body) == 1 and isinstance(tree.body[0], ast.FunctionDef))
+    nested_tests = [node for node in tree.body
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name.startswith("test")]
+    if not wrapper:
+        if nested_tests:
+            raise AmbiguousTestWrapper("只提供测试函数体，不要返回带额外顶层语句的完整测试定义")
+        return source, False
+    function = tree.body[0]
+    if not function.name.startswith("test"):
+        raise AmbiguousTestWrapper("顶层函数不是测试函数")
+    if function.decorator_list:
+        raise AmbiguousTestWrapper("带装饰器的测试函数不能归一")
+    arguments = function.args
+    if (arguments.posonlyargs or arguments.args or arguments.vararg or arguments.kwonlyargs
+            or arguments.kwarg or arguments.defaults
+            or any(item is not None for item in arguments.kw_defaults)):
+        raise AmbiguousTestWrapper("带 fixture 参数或默认值的测试函数不能归一")
+    if function.returns is not None:
+        raise AmbiguousTestWrapper("带返回注解的测试函数不能归一")
+    if not function.body:
+        raise AmbiguousTestWrapper("测试函数没有函数体")
+    if any(isinstance(node, ast.AsyncFunctionDef) for node in ast.walk(function)):
+        raise AmbiguousTestWrapper("含异步定义的测试函数不能归一")
+    lines = source.splitlines()
+    first = function.body[0].lineno
+    last = getattr(function.body[-1], "end_lineno", None) or function.body[-1].lineno
+    body = textwrap.dedent("\n".join(lines[first - 1:last])).strip()
+    if not body:
+        raise AmbiguousTestWrapper("无法从测试函数提取函数体")
+    return body, True
 
 
 class CaseAssessment(Contract):
