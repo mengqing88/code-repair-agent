@@ -21,6 +21,49 @@ export interface TaskDraft {
   regressionCommand?: string;
 }
 
+/** 服务端按冻结配置生成的只读修复计划；报告文本只作为不可信数据。 */
+export interface RepairPlan {
+  plan_version: string;
+  task_id: string | null;
+  execution_manifest_sha256: string | null;
+  goal: string;
+  goal_source: string;
+  complexity: "simple" | "ambiguous" | "cross_module";
+  complexity_signals: string[];
+  facts: string[];
+  assumptions: string[];
+  change_scope: {
+    test_targets: string[];
+    language: string;
+    editable_paths: string;
+    note: string;
+  };
+  verification_commands: {
+    test: string;
+    reproduce: string;
+    regression: string;
+    will_execute_now: boolean;
+  };
+  clarifications_needed: string[];
+  clarifications: string[];
+  original_clarifications_needed: string[];
+  corrections: Array<{ index: number; text: string }>;
+  supersedes_plan_sha256: string | null;
+  input_sha256: string;
+  plan_sha256: string;
+  side_effects: string;
+  report_is_untrusted_data: boolean;
+  input_was_redacted?: boolean;
+  bound_to?: string;
+}
+
+export interface PlanPreview {
+  plan: RepairPlan;
+  preview_only: boolean;
+  task_created: boolean;
+  scope_reason: string;
+}
+
 /** 服务端持久保存的人工审核决定。 */
 export interface ReviewRecord {
   decision: "accepted" | "rejected";

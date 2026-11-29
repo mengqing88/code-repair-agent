@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import type { SourceType, TaskDraft } from "../types";
+import { computed, ref, watch } from "vue";
+import type { RepairPlan, SourceType, TaskDraft } from "../types";
 import AppIcon from "./AppIcon.vue";
+import { planPayload, previewPlan } from "../api";
 import { fileBase64, readProjectFolder, validateArchive } from "../project-upload";
 
 // draft：父组件提供的表单草稿；emit：通知父组件确认已校验的输入。
@@ -114,6 +115,31 @@ async function readSelectedFile(event: Event) {
     reading.value = false;
     (event.target as HTMLInputElement).value = "";
   }
+}
+
+/** 只读修复计划：只由服务端按已填配置生成，输入变化后旧计划自动失效。 */
+const plan = ref<RepairPlan | null>(null);
+const planError = ref("");
+const previewing = ref(false);
+const correction = ref("");
+const complexityLabel = computed(() => ({
+  simple: "清晰单缺陷", ambiguous: "含歧义需求", cross_module: "跨模块任务",
+})[plan.value?.complexity || "simple"]);
+const planInputKey = computed(() => JSON.stringify(planPayload(draft.value)));
+watch(planInputKey, () => { plan.value = null; correction.value = ""; });
+
+async function preview(value = "") {
+  if (reading.value || previewing.value) return;
+  if (!draft.value.errorReport.trim()) { planError.value = "请先填写错误报告。"; return; }
+  if (value && !plan.value) { planError.value = "请先生成计划再提交更正。"; return; }
+  previewing.value = true; planError.value = "";
+  try {
+    const result = await previewPlan(draft.value, value ? plan.value : null, value);
+    plan.value = result.plan;
+    correction.value = "";
+  } catch (cause) {
+    planError.value = cause instanceof Error ? cause.message : "计划预览失败。";
+  } finally { previewing.value = false; }
 }
 
 /** 检查必需输入，确认后由父组件提交给本地 Python 服务。 */
@@ -323,6 +349,58 @@ function submit() {
         />
       </div>
     </details>
+    <div class="section-divider" />
+    <div class="section-heading">
+      <div>
+        <span class="section-number">03</span>
+        <h2>修复计划</h2>
+      </div>
+      <span class="field-note">只读预览，不执行</span>
+    </div>
+    <div class="field">
+      <button type="button" class="button subtle" :disabled="reading || previewing" @click="preview()">
+        {{ previewing ? "生成中…" : plan ? "重新生成计划" : "预览修复计划" }}
+      </button>
+      <p class="input-hint">只按已填配置生成目标、事实与假设、可改范围、验证命令和待澄清项；不读取源码、不调用模型、不创建任务。</p>
+    </div>
+    <div v-if="plan" class="plan-preview">
+      <p class="plan-goal">{{ plan.goal }}</p>
+      <p class="input-hint">目标为报告摘录，按不可信数据处理；复杂度：{{ complexityLabel }}。</p>
+      <div class="plan-block">
+        <strong>已确认事实</strong>
+        <ul><li v-for="(item, index) in plan.facts" :key="`fact-${index}`">{{ item }}</li></ul>
+      </div>
+      <div class="plan-block">
+        <strong>待核实假设</strong>
+        <ul><li v-for="(item, index) in plan.assumptions" :key="`assumption-${index}`">{{ item }}</li></ul>
+      </div>
+      <div class="plan-block">
+        <strong>可改范围与验证命令</strong>
+        <p class="input-hint">{{ plan.change_scope.editable_paths }}；测试目标 {{ plan.change_scope.test_targets.join("、") || "服务端默认" }}</p>
+        <p class="mono plan-command">测试：{{ plan.verification_commands.test || "未配置" }}</p>
+        <p class="mono plan-command">复现：{{ plan.verification_commands.reproduce || "未配置" }}</p>
+        <p class="mono plan-command">回归：{{ plan.verification_commands.regression || "未配置" }}</p>
+        <p class="input-hint">计划阶段不执行任何命令；可改路径与命令在创建任务时由服务端冻结。</p>
+      </div>
+      <div class="plan-block">
+        <strong>需澄清项</strong>
+        <ul><li v-for="(item, index) in plan.clarifications_needed" :key="`needed-${index}`">{{ item }}</li></ul>
+      </div>
+      <div v-if="plan.corrections.length" class="plan-block">
+        <strong>更正记录</strong>
+        <ul><li v-for="item in plan.corrections" :key="item.index">{{ item.index }}. {{ item.text }}</li></ul>
+        <p class="input-hint">原始事实与原始澄清项保持不变；上一版摘要 {{ plan.supersedes_plan_sha256 }}。</p>
+      </div>
+      <div class="field">
+        <label for="plan-correction">补充或更正计划</label>
+        <input id="plan-correction" v-model="correction" class="mono" placeholder="例如：期望输出固定为 3" />
+        <button type="button" class="button subtle" :disabled="reading || previewing || !correction.trim()" @click="preview(correction)">
+          提交更正
+        </button>
+      </div>
+      <p class="input-hint mono">计划摘要 {{ plan.plan_sha256 }}</p>
+    </div>
+    <p v-if="planError" class="error-message" role="alert">{{ planError }}</p>
     <p v-if="error" class="error-message" role="alert">{{ error }}</p>
     <div class="composer-footer">
       <span class="muted">确认输入后开始执行修复流程</span>

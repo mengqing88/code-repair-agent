@@ -18,6 +18,55 @@ function api(fetch, timers = {}) {
 const draft = { sourceType: "pasted_code", path: "", revision: "", codeText: "print(1)", fileName: "",
   fileContent: null, errorReport: "report", testTarget: "." };
 
+const planDraft = { ...draft, language: "python", testCommand: "pytest -q", reproduceCommand: "", regressionCommand: "" };
+const planResponse = (plan = {}) => ({ preview_only: true, task_created: false, scope_reason: "software_development_signal",
+  plan: { plan_sha256: "a".repeat(64), facts: [], assumptions: [],
+    verification_commands: { will_execute_now: false }, ...plan } });
+
+test("plan preview sends only a frozen configuration projection", async () => {
+  const requests = [];
+  const client = api(async (url, options) => {
+    requests.push({ url, options });
+    return { ok: true, json: async () => planResponse() };
+  });
+  const secretDraft = { ...planDraft, codeText: "SECRET_SOURCE", path: "F:/private/a.py",
+    fileContent: "SECRET_FILE", archiveBase64: "UEs=", projectFiles: [{ path: "a.py", content_base64: "eA==" }] };
+  const payload = client.planPayload(secretDraft);
+  assert.equal(payload.error_report, "report");
+  assert.equal(payload.source_type, "pasted_code");
+  for (const field of ["path", "code_text", "file_content", "file_name", "archive_base64", "project_files"]) {
+    assert.equal(payload[field], undefined, `${field} must not enter a plan preview`);
+  }
+  const result = await client.previewPlan(secretDraft);
+  assert.equal(requests[0].url, "/api/tasks/plan-preview");
+  assert.equal(result.plan.plan_sha256, "a".repeat(64));
+  const sent = JSON.parse(requests[0].options.body);
+  assert.ok(!JSON.stringify(sent).includes("SECRET"));
+  assert.equal(sent.base_plan, undefined);
+});
+
+test("plan correction carries the verified base plan and rejects invalid responses", async () => {
+  const requests = [];
+  const client = api(async (url, options) => {
+    requests.push({ url, options });
+    return { ok: true, json: async () => planResponse({ corrections: [{ index: 1, text: "期望输出固定为 3" }] }) };
+  });
+  const basePlan = { plan_sha256: "b".repeat(64) };
+  await client.previewPlan(planDraft, basePlan, "期望输出固定为 3");
+  const sent = JSON.parse(requests[0].options.body);
+  assert.equal(sent.correction, "期望输出固定为 3");
+  assert.deepEqual(sent.base_plan, basePlan);
+  const invalid = api(async () => ({ ok: true, json: async () => planResponse({ verification_commands: { will_execute_now: true } }) }));
+  await assert.rejects(invalid.previewPlan(planDraft), /服务端响应无法解析/);
+});
+
+test("task plan response requires both evidence digests", async () => {
+  const ok = api(async () => ({ ok: true, json: async () => ({ sha256: "c".repeat(64), plan: { plan_sha256: "d".repeat(64) } }) }));
+  assert.equal((await ok.getTaskPlan("e".repeat(32))).sha256, "c".repeat(64));
+  const broken = api(async () => ({ ok: true, json: async () => ({ sha256: "short", plan: { plan_sha256: "d".repeat(64) } }) }));
+  await assert.rejects(broken.getTaskPlan("e".repeat(32)), /服务端响应无法解析/);
+});
+
 test("creation sends original key and stable parameter fingerprint", async () => {
   const requests = [];
   const client = api(async (url, options) => {

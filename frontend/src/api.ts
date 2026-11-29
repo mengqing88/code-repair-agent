@@ -1,4 +1,4 @@
-import type { RepairTask, ReviewRecord, TaskDraft, StructuredError } from "./types";
+import type { RepairPlan, RepairTask, ReviewRecord, TaskDraft, StructuredError, PlanPreview } from "./types";
 import { captureClientError } from "./diagnostics";
 export interface User { id: string; username: string }
 export interface Session { user: User; csrf_token: string }
@@ -87,6 +87,32 @@ export async function taskFingerprint(draft: TaskDraft) {
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(taskPayload(draft))));
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
 }
+
+/** 计划预览只发送任务配置的白名单投影，绝不携带源码内容或本地路径。 */
+export function planPayload(draft: TaskDraft, basePlan?: RepairPlan | null, correction = "") {
+  return {
+    source_type: draft.sourceType,
+    error_report: draft.errorReport,
+    test_target: draft.testTarget,
+    language: draft.language,
+    revision: draft.sourceType === "git_repository" ? draft.revision : "",
+    test_command: draft.testCommand,
+    reproduce_command: draft.reproduceCommand,
+    regression_command: draft.regressionCommand || "",
+    ...(basePlan ? { base_plan: basePlan, correction } : {}),
+  };
+}
+
+const validPlanPreview = (value: any) => value?.preview_only === true && value?.task_created === false
+  && /^[a-f0-9]{64}$/.test(value?.plan?.plan_sha256 || "")
+  && Array.isArray(value?.plan?.facts) && Array.isArray(value?.plan?.assumptions)
+  && value?.plan?.verification_commands?.will_execute_now === false;
+export const previewPlan = (draft: TaskDraft, basePlan?: RepairPlan | null, correction = "") =>
+  request<PlanPreview>("/api/tasks/plan-preview", planPayload(draft, basePlan, correction), undefined, validPlanPreview);
+export const getTaskPlan = (id: string) => request<{ plan: RepairPlan; sha256: string }>(
+  `/api/tasks/${encodeURIComponent(id)}/plan`, undefined, undefined,
+  value => /^[a-f0-9]{64}$/.test(value?.sha256 || "")
+    && /^[a-f0-9]{64}$/.test(value?.plan?.plan_sha256 || ""));
 
 export const createTask = (draft: TaskDraft, key: string) => request<RepairTask>("/api/tasks", taskPayload(draft), key);
 export const getRequest = (key: string) => request<RepairTask>(`/api/requests/${encodeURIComponent(key)}`);

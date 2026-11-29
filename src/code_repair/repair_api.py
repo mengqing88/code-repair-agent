@@ -140,6 +140,8 @@ from code_repair.diagnostics import diagnostic_scope, process_evidence, record_e
 from code_repair.execution_manifest import (SnapshotKnowledge, freeze as freeze_execution_manifest,
                                 task_configuration, verify as verify_execution_manifest)
 from code_repair.business_scope import require_software_request
+from code_repair.repair_plan import (apply_correction, build_plan, plan_for_manifest,
+                                      verify_plan)
 from code_repair.language_support import (detect_language, detect_project_language, normalize_language, split_command,
                               validate_execution_commands)
 from code_repair.project_inputs import (MAX_ARCHIVE_BYTES, MAX_FILE_BYTES, MAX_PROJECT_FILES, MAX_TASK_REQUEST_BYTES, decode_base64,
@@ -244,6 +246,45 @@ class ReviewInput(BaseModel):
     decision: Literal["accepted", "rejected"]
     reason: str = Field(default="", max_length=2000)
     patch_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class PlanPreviewInput(BaseModel):
+    """A deliberately narrow projection of a task draft.
+
+    No local path, source contents or upload payload is accepted here, so a
+    plan preview cannot read the repository or become an alternate task entry.
+    ``base_plan`` is client-held state; the server verifies its digest and
+    refuses to trust any field the client changed.
+    """
+    model_config = ConfigDict(extra="forbid")
+    source_type: Literal["code_file", "python_file", "git_repository", "pasted_code", "directory", "zip_archive"]
+    error_report: str = Field(min_length=1, max_length=100_000)
+    test_target: str = Field(default="", max_length=4096)
+    language: str = Field(default="auto", max_length=40)
+    revision: str = Field(default="", max_length=64)
+    test_command: str = Field(default="", max_length=4096)
+    reproduce_command: str = Field(default="", max_length=4096)
+    regression_command: str = Field(default="", max_length=4096)
+    runtime_seconds: float = Field(default=1200.0, gt=0, le=3600, allow_inf_nan=False)
+    base_plan: dict | None = Field(default=None)
+    correction: str = Field(default="", max_length=4000)
+
+    @model_validator(mode="after")
+    def validate_preview(self):
+        if not self.error_report.strip():
+            raise ValueError("错误报告不能为空")
+        if self.source_type != "git_repository" and self.revision:
+            raise ValueError("固定版本仅适用于 Git 仓库")
+        if self.base_plan is not None and len(json.dumps(self.base_plan, ensure_ascii=False)) > 40_000:
+            raise ValueError("计划基线过大")
+        try:
+            split_command(self.test_command or None)
+            split_command(self.reproduce_command or None)
+            split_command(self.regression_command or None)
+        except ValueError as error:
+            raise ValueError(f"执行命令配置无效：{error}") from error
+        self.language = normalize_language(self.language)
+        return self
 
 
 class ClarificationInput(BaseModel):
@@ -1930,6 +1971,37 @@ def create_app(data_root: Path | None = None):
             info = error_info(fault)
         return {"error_id": info["error_id"], "recorded": info["diagnostics_persisted"]}
 
+    @app.post("/api/tasks/plan-preview")
+    def plan_preview(value: PlanPreviewInput, request: Request):
+        """Stateless, read-only plan: no task, patch, test, model call or write.
+
+        The scope gate mirrors task creation. The input deliberately omits local
+        paths and source payloads, so this endpoint cannot read the repository.
+        A corrected plan is client-held state whose digest is re-verified here.
+        """
+        decision = require_software_request(value.error_report, value.test_target, "", "", "",
+                                            source_type=value.source_type)
+        if (runner.deployment_mode == "untrusted"
+                and value.source_type not in ("pasted_code", "directory", "zip_archive")):
+            raise HTTPException(403, "不可信用户模式的计划预览不接受服务端本地路径来源")
+        projection = value.model_dump(exclude={"base_plan", "correction"})
+        if value.base_plan is None:
+            plan = build_plan(projection)
+        else:
+            if not value.correction.strip():
+                raise HTTPException(422, "更正内容不能为空")
+            if not verify_plan(value.base_plan):
+                raise HTTPException(422, "计划摘要与内容不一致，不能作为更正基线")
+            rebuilt = build_plan(projection)
+            if value.base_plan.get("input_sha256") != rebuilt["input_sha256"]:
+                raise HTTPException(422, "任务输入已变化，请重新生成计划后再更正")
+            try:
+                plan = apply_correction(value.base_plan, value.correction)
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from error
+        return {"plan": plan, "scope_reason": decision.reason,
+                "preview_only": True, "task_created": False}
+
     @app.post("/api/tasks", status_code=202)
     def create(request: TaskInput, http_request: Request):
         return runner.create(request, http_request.headers.get("Idempotency-Key"), http_request.state.user["id"])
@@ -1958,6 +2030,24 @@ def create_app(data_root: Path | None = None):
         manifest = verify_execution_manifest(task, directory)
         return {"manifest": manifest, "sha256": task["config"]["execution_manifest_hash"],
                 "evidence": evidence(task, directory)}
+
+    @app.get("/api/tasks/{task_id}/plan")
+    def task_plan(task_id: str, request: Request):
+        """Rebuild the plan from the frozen manifest, bound to task evidence.
+
+        Ownership is checked first; the manifest hash is verified before its
+        protected input is used, so a changed or legacy manifest cannot produce
+        a plan that claims to describe the recorded task.
+        """
+        task = runner.store.get_owned(task_id, request.state.user["id"])
+        directory = runner.store.root / "tasks" / task_id
+        manifest = verify_execution_manifest(task, directory)
+        try:
+            plan = plan_for_manifest(manifest, task_id=task_id,
+                                     manifest_sha256=task["config"]["execution_manifest_hash"])
+        except (ValueError, KeyError) as error:
+            raise HTTPException(422, str(error)) from error
+        return {"plan": plan, "sha256": task["config"]["execution_manifest_hash"]}
 
     @app.post("/api/tasks/{task_id}/replay")
     def task_replay(task_id: str, request: Request):
