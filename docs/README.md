@@ -7,6 +7,7 @@
 - [MVP 目标与验收约定](project/mvp.md)
 - [待办事项](project/TODO.md)
 - [代码修复 Agent 改造任务书（64 张任务卡）](project/代码修复Agent改造任务书.md)
+- [代码修复 Agent 续做指引（2026-11-30）](project/代码修复Agent续做指引.md)
 - [可靠性控制、外部写入与安全恢复](project/可靠性与安全恢复.md)
 - [模型上下文窗口与 ReAct 历史压缩](project/上下文压缩.md)
 
