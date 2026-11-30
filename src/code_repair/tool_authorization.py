@@ -111,6 +111,38 @@ class ToolAuthorizations:
                            "VALUES (?,?,?,?,?,'pending',strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
                            (identifier, task_id, principal, item[0], item[1]))
 
+    def status_for(self, task_id, principal, tool, parameters, binding):
+        """按与 request 相同的指纹只读查询当前审批状态，供执行前裁决使用。
+
+        不修改任何记录；过期状态由调用方按 expires_at 判定，避免在这里改变状态机。
+        """
+        fingerprint = digest({"task": task_id, "principal": principal, "tool": tool,
+                              "parameters": parameters, "binding": binding})
+        with closing(self.operations.connect()) as db:
+            row = db.execute("SELECT status,expires_at FROM tool_authorizations "
+                             "WHERE fingerprint=? ORDER BY rowid DESC LIMIT 1",
+                             (fingerprint,)).fetchone()
+        if not row:
+            return {"status": "none", "expires_at": 0}
+        return {"status": row[0], "expires_at": row[1]}
+
+    def describe(self, identifier, task_id, principal):
+        """只读查询一条审批的状态，强制任务与主体归属校验。
+
+        无权主体不能查询另一账号的审批：记录不存在或归属不符时返回 None，
+        不泄露另一账号审批的存在、参数或目标。仅服务端授权入口调用。
+        """
+        with closing(self.operations.connect()) as db:
+            row = db.execute("SELECT status,expires_at,tool,principal FROM tool_authorizations "
+                             "WHERE id=? AND task_id=? AND principal=?",
+                             (identifier, task_id, principal)).fetchone()
+        if not row:
+            return None
+        status = row[0]
+        if status in ("pending", "approved") and row[1] <= time.time():
+            status = "expired"
+        return {"status": status, "tool": row[2], "principal": row[3], "expires_at": row[1]}
+
     def consume(self, identifier, task_id, principal):
         with closing(self.operations.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")

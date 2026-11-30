@@ -514,6 +514,66 @@ class MCPToolClient:
             return self._call_external_write(name, binding, argument_data, timeout)
         return self._invoke_tool(binding, argument_data, timeout)
 
+    def policy_context(self, name, tool_path=""):
+        """构造统一裁决所需的固化上下文，全部来自服务端已知事实。"""
+        from code_repair.tool_policy import build_context
+        binding = self._bindings.get(name)
+        risk = "external_write" if binding and binding.policy.access == "external_write" else "read_only"
+        return build_context(tool=name, principal=self.principal, task_id=self.task_id,
+                             task_path=tool_path, risk=risk)
+
+    def approval_status(self, name, arguments):
+        """从持久化的审批记录读取当前状态，供执行前裁决使用。
+
+        指纹构造与 _call_external_write 的 request 完全一致；这里只读不改写状态机，
+        也不接受任何来自提示词或 UI 的审批字段。
+        """
+        import time
+        from code_repair.tool_authorization import ToolAuthorizations
+        from code_repair.tool_policy import authorization_status
+        binding = self._bindings.get(name)
+        if binding is None or self.operation_store is None:
+            return "none"
+        server = next((item.model_dump() for item in (self._servers or [])
+                       if item.name == binding.server_name), {})
+        authorizations = ToolAuthorizations(self.operation_store)
+        record = authorizations.status_for(
+            self.task_id, self.principal, name, arguments,
+            {"server": server, "schema": binding.input_schema, "policy": binding.policy.model_dump()})
+        return authorization_status(record, now=time.time())
+
+    def preflight(self, name, arguments, *, tool_path="", role=None, authorization=None):
+        """执行前只读裁决：不调用工具、不消耗授权，只给出稳定码与可读理由。
+
+        allowlist、角色白名单、Schema 与敏感输入在这里集中判定；审批状态默认从
+        服务端持久化记录读取。调用方可显式传入 authorization 覆盖（仅测试或已核实的
+        上层裁决），但任何来自提示词或 UI 的字段都不会进入这里。
+        """
+        from code_repair.multi_agent import current_agent_role, tool_allowed
+        from code_repair.input_protection import protect_input, sensitive_tool_path
+        from code_repair.tool_policy import decide
+
+        context = self.policy_context(name, tool_path)
+        binding = self._bindings.get(name)
+        enabled = binding is not None and self._loop is not None and not self._closed
+        active = role if role is not None else current_agent_role()
+        role_allowed = active is None or tool_allowed(name, active)
+        sensitive = False
+        schema_valid = True
+        if isinstance(arguments, Mapping):
+            data = dict(arguments)
+            sensitive = bool(sensitive_tool_path(data)) or (
+                protect_input(data, settings=self._input_settings) != data)
+            if binding is not None:
+                schema_valid = not _tool_argument_issues(binding, data)
+        else:
+            schema_valid = False
+        if authorization is None:
+            authorization = self.approval_status(name, arguments)
+        return decide(context, enabled=enabled, role_allowed=role_allowed,
+                      sensitive=sensitive, schema_valid=schema_valid,
+                      authorization=authorization)
+
     def validate_tool_arguments(self, name, arguments, *, normalize=False):
         binding = self._bindings.get(name)
         if binding is None:

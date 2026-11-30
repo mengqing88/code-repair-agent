@@ -39,8 +39,10 @@ class ActionGuard:
         if repeated >= self.repetitions or cycle:
             trace("react.progress", "stopped", decision="repeated_action_result",
                   details={"signature": signature, "repetitions": repeated, "cycle_length": cycle})
+            from code_repair.tool_policy import NO_PROGRESS, _next_action
             raise Fault("agent_no_progress", "工具动作及返回结果反复重复，已暂停以避免无进展循环",
-                        category="validation", next_action="请补充新的线索，或说明需要改变的排查方向")
+                        category="validation", next_action=_next_action(NO_PROGRESS),
+                        details={"policy_code": NO_PROGRESS})
         if repeated > 1:
             return {"code": "repeated_action_warning", "message": "相同动作没有产生新证据，请改变参数、工具或结束分析"}
         return None
