@@ -334,6 +334,8 @@ def freeze(task, directory, request, knowledge):
                      for key in ("language", "test_command", "reproduce_command", "regression_command")},
                  "deployment_mode": task["config"].get("deployment_mode", "local")},
         "stage_budget": _stage_budget_snapshot(task),
+        # 操作者选择的项目约定；仓库正文与日志里的同类文字不会进入这里。
+        "conventions": task["config"].get("project_conventions"),
         "evidence": {"trace": "trace.jsonl", "index": "computed_from_trace_and_artifacts",
                      "tool_contract": "mcp-tools.snapshot.json"}}
     manifest["task"]["persistence"] = {key: task["config"].get(key) for key in
@@ -406,6 +408,8 @@ def verify(task, directory, *, runtime=False):
     if protect_input(task["state"].get("original_report")) != manifest["task"].get("initial_state", {}).get("original_report"):
         raise Fault("configuration_changed", "任务原始缺陷描述与冻结清单不一致", category="validation")
     verify_stage_budget(task, manifest)
+    from code_repair.project_conventions import verify_snapshot
+    verify_snapshot(manifest.get("conventions"), task["config"].get("project_conventions"))
     # Optional operator-managed execution profile. Legacy tasks without one keep
     # their original verification path; no dependency is installed here.
     profile_path = task["config"].get("execution_profile_path")

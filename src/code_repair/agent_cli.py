@@ -102,6 +102,10 @@ def make_parser() -> argparse.ArgumentParser:
         help="代码执行方式（默认 Docker；host 仅适用于可信本地代码）",
     )
     parser.add_argument("--knowledge-base", type=Path, default=default_knowledge_path(), help="修复经验 SQLite 知识库路径")
+    parser.add_argument(
+        "--convention-file", type=Path, default=None,
+        help="操作者选择的项目约定 JSON（数组或 {conventions: [...]}；只影响代码风格，不改变权限）",
+    )
     return parser
 
 
@@ -398,6 +402,14 @@ def _run_repair_workflow_scoped(args, source, error_report, project_root):
         code_text=args.code_text,
     )
     initial_state["remaining_budget"]["seconds"] = context.remaining()
+    # 约定只能来自操作者显式指定的文件；仓库内的说明文档不会被读取成约定。
+    convention_snapshot = None
+    if getattr(args, "convention_file", None):
+        from code_repair.project_conventions import load_conventions, snapshot
+        conventions = load_conventions(args.convention_file)
+        convention_snapshot = snapshot(conventions) if conventions else None
+        if convention_snapshot:
+            initial_state["project_conventions"] = convention_snapshot
     from code_repair.execution_manifest import freeze, task_configuration, SnapshotKnowledge
     from code_repair.recovery_store import source_fingerprint
     directory = project_root / "work" / "tasks" / task_id
@@ -415,6 +427,8 @@ def _run_repair_workflow_scoped(args, source, error_report, project_root):
         "cli_knowledge_backend": "postgres" if postgres_knowledge_base is not None else "sqlite",
         "effect_keys": {name: uuid4().hex for name in ("apply_patch", "save_case", "reject_patch")}},
         "execution": "queued", "review": None, "source_label": "CLI"}
+    if convention_snapshot:
+        task["config"]["project_conventions"] = convention_snapshot
     # CLI 的总时间沿用原有默认值，只在清单里冻结阶段级上限，便于复跑时对照。
     task["config"]["runtime_seconds"] = DEFAULT_MAX_RUNTIME_SECONDS
     if postgres_knowledge_base is not None:

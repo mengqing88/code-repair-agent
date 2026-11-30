@@ -180,6 +180,8 @@ class RepairState(TypedDict):
     error_info: NotRequired[dict[str, object] | None]
     # patch_correction_scope：Git 明确定位到的失败文件；仅用于受限片段更正，可缺省。
     patch_correction_scope: NotRequired[dict[str, object] | None]
+    # project_conventions：操作者显式选择的项目约定快照；只影响代码风格，可缺省。
+    project_conventions: NotRequired[dict[str, object] | None]
     accounting: NotRequired[dict[str, object]]
     warnings: NotRequired[list[str]]
     # agent_messages：代理之间的结构化交接记录；不把自然语言对话作为调度协议。

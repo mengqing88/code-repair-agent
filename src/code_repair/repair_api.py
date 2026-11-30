@@ -142,6 +142,7 @@ from code_repair.execution_manifest import (SnapshotKnowledge, freeze as freeze_
 from code_repair.business_scope import require_software_request
 from code_repair.repair_plan import (apply_correction, build_plan, plan_for_manifest,
                                       verify_plan)
+from code_repair.project_conventions import accept_conventions, snapshot
 from code_repair.language_support import (detect_language, detect_project_language, normalize_language, split_command,
                               validate_execution_commands)
 from code_repair.project_inputs import (MAX_ARCHIVE_BYTES, MAX_FILE_BYTES, MAX_PROJECT_FILES, MAX_TASK_REQUEST_BYTES, decode_base64,
@@ -157,6 +158,15 @@ class ProjectFileInput(BaseModel):
     def validate_path(self):
         project_path(self.path)
         return self
+
+
+class ConventionInput(BaseModel):
+    """操作者给出的项目约定；只影响代码风格，不携带任何权限。"""
+
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["style", "naming", "error_handling", "logging", "docs"]
+    text: str = Field(min_length=1, max_length=600)
+    applies_to: list[str] = Field(min_length=1, max_length=8)
 
 
 class TaskInput(BaseModel):
@@ -176,6 +186,8 @@ class TaskInput(BaseModel):
     reproduce_command: str = Field(default="", max_length=4096)
     regression_command: str = Field(default="", max_length=4096)
     runtime_seconds: float = Field(default=1200.0, gt=0, le=3600, allow_inf_nan=False)
+    # 可选：由操作者逐条选择的项目约定；仓库文档里的同类文字不会自动进入这里。
+    conventions: list[ConventionInput] = Field(default_factory=list, max_length=16)
 
     @model_validator(mode="after")
     def validate_input(self):
@@ -1056,8 +1068,17 @@ class RepairRunner:
         state = create_initial_state(task_id, source, request.error_report,
                                      code_text=request.code_text if request.source_type == "pasted_code" else None,
                                      remaining_seconds=request.runtime_seconds)
+        try:
+            conventions = accept_conventions([item.model_dump() for item in request.conventions])
+        except Fault:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
+        convention_snapshot = snapshot(conventions) if conventions else None
         if import_summary and import_summary["skipped_count"]:
             state["warnings"] = [f"项目导入已排除 {import_summary['skipped_count']} 项凭据、依赖或缓存路径。"]
+        if convention_snapshot:
+            # 只把操作者确认的约定写进状态；仓库文档里的同类文字不会出现在这里。
+            state["project_conventions"] = convention_snapshot
         task = {
             "state": state, "execution": "queued", "review": None,
             "progress": initial_progress(),
@@ -1076,6 +1097,7 @@ class RepairRunner:
                        "knowledge_path": str(self.accounts.knowledge_path(user_id) if user_id else self.knowledge.path),
                        **({"user_memory_snapshot": self.personal_memory(user_id).list()} if user_id else {}),
                        "source_fingerprint": source_fingerprint(source, source_root),
+                       **({"project_conventions": convention_snapshot} if convention_snapshot else {}),
                        "allowed_paths": [source_path.name] if request.source_type in ("python_file", "code_file") else
                                         [str(source.get("file_name", "target.py"))] if request.source_type == "pasted_code" else ["."]},
             "created_at": timestamp(), "updated_at": timestamp(),
