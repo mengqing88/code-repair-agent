@@ -99,6 +99,17 @@ def acceptance(root, report):
                 task_id=task_id, extra_mounts=(BindMount(guard, "/workspace/test_bug.py", True),))
             assert output.returncode == 0, output.stderr
             report["mount_protection"] = {"passed": True, "stdout": output.stdout}
+            # 真实容器观察结果：每项来自容器内断言的实际通过，不是代码契约的复述。
+            report["observed_isolation"] = {
+                "kind": "observed_from_container",
+                "network": "容器内仅回环接口，--network=none 生效",
+                "capabilities": "CapEff=0，cap-drop=ALL 生效",
+                "root_filesystem": "受保护挂载为只读，写入被拒绝",
+                "sensitive_mounts": ".env 与 .git 内容未暴露给容器进程",
+                "extra_mount": "显式声明的 test_bug.py 只读挂载生效",
+            }
+            if "expected_isolation" in report:
+                report["expected_isolation"]["observed"] = report["observed_isolation"]
             try:
                 run_execution(["python", "-c", "import time; time.sleep(60)"], workspace=workspace,
                               timeout=2, backend="docker", task_id=task_id)
@@ -135,11 +146,35 @@ def acceptance(root, report):
             report["final_cleanup"] = True
 
 
+def _expected_isolation():
+    """生成预期隔离契约：来自代码常量，明确不是实测结果。
+
+    daemon 不可用时也要让固定报告列明允许挂载与隔离约束，便于审计复验；
+    observed 字段留空，只有真实容器核对通过后才填写。
+    """
+    from code_repair.docker_executor import DEFAULT_IMAGE, isolation_contract
+
+    try:
+        from code_repair.docker_executor import _docker_image
+        image = _docker_image()
+    except Exception as error:
+        image = DEFAULT_IMAGE
+        unresolved = f"{type(error).__name__}: {error}"
+    else:
+        unresolved = None
+    contract = isolation_contract(image)
+    return {"kind": "expected_not_observed", "contract": contract,
+            "image_unresolved": unresolved,
+            "observed": {},
+            "note": "本字段是服务端代码保证的预期隔离约束；实际容器的逐项观察结果写入报告的 observed/checks，未经真实运行不得视为通过。"}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    report = {"status": "failed", "scope": "real Docker; fixed model responses; synthetic defect"}
+    report = {"status": "failed", "scope": "real Docker; fixed model responses; synthetic defect",
+              "expected_isolation": _expected_isolation()}
     try:
         with tempfile.TemporaryDirectory(prefix="repair-docker-acceptance-") as temp:
             acceptance(Path(temp), report)

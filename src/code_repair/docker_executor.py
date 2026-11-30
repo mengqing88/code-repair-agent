@@ -19,6 +19,52 @@ DEFAULT_IMAGE = "code-repair-sandbox:py311"
 _IMAGE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]*$")
 _HIDDEN_DIRECTORIES = {".aws", ".azure", ".docker", ".gnupg", ".kube", ".ssh"}
 
+# 隔离执行的固定约束。执行参数与验收报告的契约描述共用这组常量，
+# 避免报告写一套、实际 docker run 又是另一套。
+_NETWORK_FLAG = "--network=none"
+_ROOTFS_FLAG = "--read-only"
+_CAPABILITY_FLAGS = ("--cap-drop=ALL", "--security-opt=no-new-privileges")
+_RESOURCE_FLAGS = ("--memory=768m", "--memory-swap=768m", "--cpus=1", "--pids-limit=128")
+_TMPFS_TARGET = "/tmp"
+_TMPFS_OPTIONS = "rw,nosuid,nodev,noexec,size=64m"
+_ENV_FLAGS = ("--env", "PYTHONDONTWRITEBYTECODE=1")
+
+
+def isolation_contract(image: str) -> dict:
+    """返回代码层面保证的隔离约束，供验收报告与审计核对。
+
+    这是预期契约，不是实测观察结果；真实容器下的逐项核对由
+    evaluation.docker_acceptance 完成并记录。daemon 权限按执行主机如实给出：
+    Windows 当前以 root（0:0）运行容器内的绑定挂载，这是公网部署需要在
+    专用 Linux worker 上复验的已知风险点，不在此处美化。
+    """
+    if os.name == "nt":
+        user = "0:0"
+        user_note = "Windows 主机绑定挂载当前以容器 root 运行，需在专用 Linux worker 上复验非 root 运行"
+    elif hasattr(os, "getuid") and hasattr(os, "getgid"):
+        user = f"{os.getuid()}:{os.getgid()}"
+        user_note = "使用宿主当前用户的 UID/GID 运行容器进程"
+    else:
+        user = "unspecified"
+        user_note = "当前平台无法取得 UID/GID"
+    return {
+        "image": image,
+        "network": _NETWORK_FLAG,
+        "root_filesystem": _ROOTFS_FLAG,
+        "capabilities": list(_CAPABILITY_FLAGS),
+        "resources": list(_RESOURCE_FLAGS),
+        "tmpfs": {"target": _TMPFS_TARGET, "options": _TMPFS_OPTIONS},
+        "environment": list(_ENV_FLAGS),
+        "container_user": user,
+        "container_user_note": user_note,
+        "mount_policy": {
+            "workspace": "任务副本挂载到 /workspace，可写",
+            "sensitive_paths": "敏感目录与文件用空文件/目录覆盖为只读，不暴露宿主密钥",
+            "git_metadata": "仅挂载本任务私有 Git 仓库，历史对象与凭据不进入容器",
+            "extra_mounts": "调用方显式声明的挂载，按声明的读写属性处理",
+        },
+    }
+
 
 @dataclass(frozen=True)
 class BindMount:
@@ -247,15 +293,12 @@ def run_in_docker(
         mounts.extend(_sensitive_mounts(root, overlay))
         mounts.extend(extra_mounts)
         docker_command = [binary, "run", "--rm", "--pull=never", "--init", "--name", name,
-                          "--label", f"coderepair.task={label_value}", "--network=none",
-                          "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                          "--memory=768m", "--memory-swap=768m", "--cpus=1", "--pids-limit=128",
-                          "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=64m",
-                          "--env", "PYTHONDONTWRITEBYTECODE=1"]
-        if os.name == "nt":
-            docker_command.extend(("--user", "0:0"))
-        elif hasattr(os, "getuid") and hasattr(os, "getgid"):
-            docker_command.extend(("--user", f"{os.getuid()}:{os.getgid()}"))
+                          "--label", f"coderepair.task={label_value}", _NETWORK_FLAG,
+                          _ROOTFS_FLAG, *_CAPABILITY_FLAGS, *_RESOURCE_FLAGS,
+                          "--tmpfs", f"{_TMPFS_TARGET}:{_TMPFS_OPTIONS}", *_ENV_FLAGS]
+        contract = isolation_contract(image)
+        if contract["container_user"] != "unspecified":
+            docker_command.extend(("--user", contract["container_user"]))
         for mount in mounts:
             docker_command.extend(("--mount", _mount_argument(mount)))
         docker_command.extend(("--workdir", "/workspace", image, *command))
