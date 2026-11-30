@@ -85,21 +85,63 @@ class UserAccounts:
             raise HTTPException(401, "用户名或密码不正确")
         return {"id": row[0], "username": row[1]}
 
-    def limit(self, operation, address, username=""):
+    # 每个限流窗口的阈值（60 秒）。区分认证与提交，便于按部署策略调整。
+    LIMIT_MAXIMUM = {
+        "register:ip": 30, "register:name": 10,
+        "login:ip": 30, "login:name": 10,
+        "task_create:account": 20, "task_create:ip": 60,
+    }
+    _LIMIT_WINDOW_SECONDS = 60
+    _LIMIT_RETENTION_SECONDS = 600
+
+    @staticmethod
+    def limit_key(operation, dimension, identity):
+        """限流键只存 SHA-256 摘要，不写入用户名、来源地址或账号明文。"""
+        return hashlib.sha256(f"{operation}:{dimension}:{identity}".encode()).hexdigest()
+
+    def limit(self, operation, address, username="", *, on_success=False, account=""):
+        """对认证或提交入口做原子限流，并返回脱敏后的诊断信息。
+
+        on_success=True 表示本次认证成功：释放该来源与名称的失败累计，避免正常登录
+        被后续尝试误锁；仍返回当前计数，不因成功而放大限制。account 用于提交入口的
+        账号维度限流，与 username 分开，避免把账号写进限流键明文。
+        """
+        from code_repair.resilience import trace
+
         now = time.time()
-        keys = [(f"{operation}:ip:{address}", 30), (f"{operation}:name:{username.lower()}", 10)]
+        dimensions = [(f"{operation}:ip", address, self.LIMIT_MAXIMUM.get(f"{operation}:ip", 30))]
+        if operation in ("login", "register") and username:
+            dimensions.append((f"{operation}:name", username.lower(),
+                               self.LIMIT_MAXIMUM.get(f"{operation}:name", 10)))
+        if account:
+            dimensions.append((f"{operation}:account", account,
+                               self.LIMIT_MAXIMUM.get(f"{operation}:account", 20)))
+        counters = {}
         limited = False
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("DELETE FROM auth_limits WHERE started<?", (now - 600,))
-            for key, maximum in keys:
-                key = hashlib.sha256(key.encode()).hexdigest()
+            db.execute("DELETE FROM auth_limits WHERE started<?", (now - self._LIMIT_RETENTION_SECONDS,))
+            for scope, identity, maximum in dimensions:
+                key = self.limit_key(scope, "key", identity)
                 row = db.execute("SELECT started,attempts FROM auth_limits WHERE key=?", (key,)).fetchone()
-                started, attempts = (row[0], row[1] + 1) if row and now - row[0] < 60 else (now, 1)
-                db.execute("INSERT OR REPLACE INTO auth_limits VALUES (?,?,?)", (key, started, attempts))
-                limited = limited or attempts > maximum
+                if on_success:
+                    db.execute("DELETE FROM auth_limits WHERE key=?", (key,))
+                    attempts = 0
+                else:
+                    started, attempts = (row[0], row[1] + 1) if row and now - row[0] < self._LIMIT_WINDOW_SECONDS else (now, 1)
+                    db.execute("INSERT OR REPLACE INTO auth_limits VALUES (?,?,?)", (key, started, attempts))
+                    limited = limited or attempts > maximum
+                counters[scope.split(":", 1)[1]] = {"attempts": attempts, "maximum": maximum}
+        trace("auth.limit", "applied" if not limited else "throttled",
+              decision=operation, details={"dimensions": counters, "on_success": bool(on_success)})
         if limited:
-            raise HTTPException(429, "尝试次数过多，请稍后再试", headers={"Retry-After": "60"})
+            raise HTTPException(
+                429,
+                {"code": "rate_limited", "message": "尝试次数过多，请稍后再试",
+                 "dimensions": counters, "retry_after_seconds": self._LIMIT_WINDOW_SECONDS},
+                headers={"Retry-After": str(self._LIMIT_WINDOW_SECONDS)},
+            )
+        return counters
 
     def new_session(self, user_id, previous=None):
         token = secrets.token_urlsafe(32)

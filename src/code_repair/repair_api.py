@@ -984,7 +984,7 @@ class RepairRunner:
             raise Fault("permission_denied", "任务长期记忆路径与用户归属不一致", category="permission")
         return knowledge
 
-    def create(self, request: TaskInput, key: str | None = None, user_id=None):
+    def create(self, request: TaskInput, key: str | None = None, user_id=None, source_address="local"):
         if self.deployment_mode == "untrusted":
             if (request.source_type != "pasted_code" and request.file_content is None
                     and request.project_files is None and request.archive_base64 is None):
@@ -1006,7 +1006,9 @@ class RepairRunner:
                 raise HTTPException(422, str(error)) from error
             existing = self.store.request_task(key, request_input, user_id)
             if existing:
+                # 幂等重放不是新提交，不占用限流额度。
                 return existing
+            self.accounts.limit("task_create", source_address, account=user_id or "anonymous")
             return self._create(request, key, request_input, user_id)
 
     def _create(self, request, key, request_input, user_id=None):
@@ -1800,8 +1802,19 @@ def create_app(data_root: Path | None = None):
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error_response(request, error):
-        fault = Fault(f"http_{error.status_code}", str(error.detail),
+        # 结构化 detail（如限流）携带稳定码与诊断字段，原样展开到 error 结构，
+        # 运营者不必从字符串里解析；普通字符串 detail 保持既有行为。
+        structured = error.detail if isinstance(error.detail, dict) else None
+        if structured and structured.get("code"):
+            code = str(structured["code"])
+            message = str(structured.get("message") or error.detail)
+        else:
+            code = f"http_{error.status_code}"
+            message = str(error.detail)
+        fault = Fault(code, message,
             category="permission" if error.status_code in (401, 403) else "validation" if error.status_code == 422 else "business")
+        if structured:
+            fault.details.update({key: value for key, value in structured.items() if key != "code"})
         info = record_error(error, fault.as_dict(), operation="http.request")
         return JSONResponse({"detail": info["message"], "error": info}, status_code=error.status_code, headers=error.headers)
 
@@ -1884,17 +1897,25 @@ def create_app(data_root: Path | None = None):
                             secure=request.url.scheme == "https", samesite="strict", path="/")
         return response
 
+    def request_address(request: Request):
+        """只用服务端直连地址，绝不信任 X-Forwarded-For 等任意代理头。"""
+        return request.client.host if request.client else "local"
+
     @app.post("/api/auth/register", status_code=201)
     def register(value: Credentials, request: Request):
-        runner.accounts.limit("register", request.client.host if request.client else "local", value.username)
-        response = signed_in(runner.accounts.register(value.username, value.password.get_secret_value()), request)
+        runner.accounts.limit("register", request_address(request), value.username)
+        user = runner.accounts.register(value.username, value.password.get_secret_value())
+        runner.accounts.limit("register", request_address(request), value.username, on_success=True)
+        response = signed_in(user, request)
         response.status_code = 201
         return response
 
     @app.post("/api/auth/login")
     def login(value: Credentials, request: Request):
-        runner.accounts.limit("login", request.client.host if request.client else "local", value.username)
-        return signed_in(runner.accounts.login(value.username, value.password.get_secret_value()), request)
+        runner.accounts.limit("login", request_address(request), value.username)
+        user = runner.accounts.login(value.username, value.password.get_secret_value())
+        runner.accounts.limit("login", request_address(request), value.username, on_success=True)
+        return signed_in(user, request)
 
     @app.get("/api/auth/me")
     def me(request: Request):
@@ -2041,7 +2062,8 @@ def create_app(data_root: Path | None = None):
 
     @app.post("/api/tasks", status_code=202)
     def create(request: TaskInput, http_request: Request):
-        return runner.create(request, http_request.headers.get("Idempotency-Key"), http_request.state.user["id"])
+        return runner.create(request, http_request.headers.get("Idempotency-Key"),
+                             http_request.state.user["id"], request_address(http_request))
 
     @app.get("/api/requests/{key}")
     def request_status(key: str, request: Request):
