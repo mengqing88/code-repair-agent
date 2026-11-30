@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from threading import Thread
 from uuid import uuid4
 
 from code_repair.resilience import Fault, current, run_process, trace
@@ -132,6 +133,29 @@ def _cli(command: list[str], timeout: float, *, stdout=subprocess.PIPE, stderr=s
                        stderr=None if capture_output else stderr, text=not capture_output,
                        encoding="utf-8" if capture_output else None,
                        errors="replace" if capture_output else None, check=False, timeout=timeout)
+
+
+def docker_readiness(timeout: float = 2.0) -> bool:
+    """有界只读探测 Docker CLI 与 daemon 是否可用，供就绪探针调用。
+
+    不启动容器、不挂载工作区、不调用模型，也不返回 socket 地址或版本文本；
+    调用方只得到一个布尔值。CLI 缺失、daemon 不可连或超时都视为不可用。
+    自身用 daemon 线程加 deadline 收口，不把有界性完全寄托在 _cli 上。
+    """
+    box: dict[str, bool] = {}
+
+    def probe():
+        try:
+            binary = _docker_binary()
+            result = _cli([binary, "info", "--format", "{{.ServerVersion}}"], timeout)
+            box["up"] = result.returncode == 0
+        except BaseException:
+            box["up"] = False
+
+    worker = Thread(target=probe, daemon=True)
+    worker.start()
+    worker.join(max(0.0, timeout))
+    return box.get("up", False)
 
 
 def cleanup_docker_task(task_id: str) -> bool:

@@ -1775,6 +1775,93 @@ class RepairRunner:
             return self.store.get(task_id)
 
 
+# 就绪探针：只做只读、有界、不付费的检查。公开响应只允许出现状态码，
+# 不返回连接串、路径、账号或任何来自检查异常的原文，避免信息外泄。
+READY_PROBE_TIMEOUT = 2.0
+READY_STATUS_OK = "ok"
+READY_STATUS_UNAVAILABLE = "unavailable"
+READY_STATUS_DEGRADED = "degraded"
+READY_STATUS_SKIPPED = "skipped"
+
+
+def _check_database(runner) -> str:
+    try:
+        with runner.store.connect() as db:
+            db.execute("SELECT 1").fetchone()
+        return READY_STATUS_OK
+    except BaseException:
+        return READY_STATUS_UNAVAILABLE
+
+
+def _check_scheduler(runner) -> str:
+    # 派发线程尚未启动（lifespan 未进入）或已停止都视为不可用。
+    if runner.dispatch_stop.is_set():
+        return READY_STATUS_UNAVAILABLE
+    thread = runner.dispatch_thread
+    if thread is None or not thread.is_alive():
+        return READY_STATUS_UNAVAILABLE
+    return READY_STATUS_OK
+
+
+def _check_docker(runner) -> str:
+    if runner.execution_backend != "docker":
+        return READY_STATUS_SKIPPED
+    try:
+        from code_repair.docker_executor import docker_readiness
+        return READY_STATUS_OK if docker_readiness() else READY_STATUS_UNAVAILABLE
+    except BaseException:
+        return READY_STATUS_UNAVAILABLE
+
+
+def _check_qdrant(runner) -> str:
+    # 未配置时是可降级的可选依赖；配置后做只读探测，离线记为 degraded，不影响就绪。
+    index = getattr(runner.knowledge, "qdrant_index", None)
+    if index is None:
+        return READY_STATUS_SKIPPED
+    try:
+        collection = getattr(index, "collection_name", None)
+        index.client.collection_exists(collection)
+        return READY_STATUS_OK
+    except BaseException:
+        return READY_STATUS_DEGRADED
+
+
+def readiness_report(runner, *, timeout: float = READY_PROBE_TIMEOUT) -> tuple[int, dict]:
+    """并发执行只读探针，返回 (http_status, payload)。
+
+    每项在独立 daemon 线程运行，主线程按总 deadline 收口；超时、异常一律
+    映射成固定状态码。必需服务失败 -> 503，可降级服务异常仍可 200。
+    """
+    checks: dict[str, str] = {}
+    required = {"database": _check_database, "scheduler": _check_scheduler, "docker": _check_docker}
+    optional = {"qdrant": _check_qdrant}
+    deadline = time.monotonic() + max(0.05, timeout)
+
+    def run(name, probe, box):
+        try:
+            box[name] = probe(runner)
+        except BaseException:
+            box[name] = READY_STATUS_UNAVAILABLE
+
+    box: dict[str, str] = {}
+    threads = []
+    for name, probe in {**required, **optional}.items():
+        worker = Thread(target=run, args=(name, probe, box), daemon=True)
+        worker.start()
+        threads.append(worker)
+    for worker in threads:
+        worker.join(max(0.0, deadline - time.monotonic()))
+
+    for name in required:
+        checks[name] = box.get(name, READY_STATUS_UNAVAILABLE)
+    for name in optional:
+        checks[name] = box.get(name, READY_STATUS_DEGRADED)
+
+    healthy = all(checks[name] in (READY_STATUS_OK, READY_STATUS_SKIPPED) for name in required)
+    status = READY_STATUS_OK if healthy else READY_STATUS_UNAVAILABLE
+    return (200 if healthy else 503), {"status": status, "checks": checks}
+
+
 def create_app(data_root: Path | None = None):
     public_hosts, public_origins = _public_web_allowlist()
     root = data_root or Path(os.environ.get("REPAIR_DATA_DIR", PROJECT_ROOT / "work" / "web"))
@@ -1867,7 +1954,7 @@ def create_app(data_root: Path | None = None):
                 origin = request.headers.get("origin")
                 if origin and not _allowed_request_origin(origin, host, public_origins):
                     raise Fault("origin_denied", "请求来源不受支持", category="permission")
-                public = request.url.path in ("/api/health", "/api/auth/register", "/api/auth/login")
+                public = request.url.path in ("/api/health", "/api/ready", "/api/auth/register", "/api/auth/login")
                 if request.url.path.startswith("/api/") and not public:
                     token = request.cookies.get(SESSION_COOKIE)
                     user = runner.accounts.session(token)
@@ -2038,7 +2125,14 @@ def create_app(data_root: Path | None = None):
 
     @app.get("/api/health")
     def health():
+        # 存活探针：仅表示进程在监听，不依赖数据库、调度器或执行后端。
         return {"status": "ok"}
+
+    @app.get("/api/ready")
+    def ready():
+        # 就绪探针：只读、有界、不调用模型；公开响应仅含状态码。
+        code, payload = readiness_report(runner)
+        return JSONResponse(status_code=code, content=payload)
 
     @app.post("/api/client-errors", status_code=202)
     def client_error(request: ClientFaultInput, http_request: Request):
