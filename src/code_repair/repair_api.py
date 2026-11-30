@@ -505,8 +505,31 @@ class TaskStore(ProgressStore):
             raise HTTPException(409, "幂等键已用于不同任务参数")
         return self.get_owned(row[1], user_id) if user_id else self.get(row[1])
 
+    def account_task_usage(self, db, user_id):
+        """统计账号当前占位的任务，数据来自持久化任务而非内存计数。
+
+        与 create_once 的插入共用事务，重启后仍可核对；终态任务不占位。
+        """
+        from code_repair.account_quota import usage
+        rows = db.execute(
+            "SELECT t.payload FROM tasks t JOIN task_owners o ON o.task_id=t.id WHERE o.user_id=?",
+            (user_id,)).fetchall()
+        return usage([json.loads(row[0]) for row in rows])
+
     def create_once(self, task, key, parameters, user_id=None):
+        from code_repair.account_quota import configured_quota, decide
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if user_id:
+                used = self.account_task_usage(db, user_id)
+                decision = decide(used, configured_quota())
+                if not decision["allowed"]:
+                    raise HTTPException(
+                        429,
+                        {"code": decision["code"], "message": decision["reason"],
+                         "dimensions": decision["dimensions"], "retry_after_seconds": 60},
+                        headers={"Retry-After": "60"},
+                    )
             db.execute("INSERT INTO requests VALUES (?, ?, ?)", (f"{user_id}:{key}" if user_id else key, digest(parameters), task["state"]["task_id"]))
             self._write(db, task)
             if user_id:
