@@ -1,6 +1,0 @@
---- a/target.py
-+++ b/target.py
-@@ -1,2 +1,2 @@
- def inclusive_range(start, end):
--    return list(range(start, end))
-+    return list(range(start, end + 1))

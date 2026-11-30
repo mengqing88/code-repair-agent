@@ -57,10 +57,3 @@ code-repair-account = "code_repair.account_cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["code_repair*"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["src", "."]
-# 在收集 API 前隔离真实 RAG，并同时覆盖显式执行的 evaluation 测试。
-addopts = ["-p", "tests.pytest_config"]
-norecursedirs = ["work", ".venv", "frontend", "evaluation", ".git"]
