@@ -178,6 +178,8 @@ class RepairState(TypedDict):
     # budget_exhausted：最近一次耗尽的具体预算维度；status 仍保留兼容的总状态。
     budget_exhausted: NotRequired[BudgetKind | None]
     error_info: NotRequired[dict[str, object] | None]
+    # patch_correction_scope：Git 明确定位到的失败文件；仅用于受限片段更正，可缺省。
+    patch_correction_scope: NotRequired[dict[str, object] | None]
     accounting: NotRequired[dict[str, object]]
     warnings: NotRequired[list[str]]
     # agent_messages：代理之间的结构化交接记录；不把自然语言对话作为调度协议。

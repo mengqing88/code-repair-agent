@@ -23,6 +23,8 @@ from code_repair.llm_client import ModelCallResult, ModelToolCall, ask_model_wit
 from code_repair.model_contracts import generate_object, PatchProposal, RagPatchProposal, validate_tool_arguments
 from code_repair.resilience import (Fault, budget_fault, cleanup_scope, current, execution_scope, trace, track_node, error_info as _error_info,
                         failure_update as _failure_update, rollback_error, traced_call, trace_workflow_end)
+from code_repair.patch_correction import (CorrectionRejected, CorrectionScope, identify_failures,
+                                          rebuild_candidate)
 # RepairState：所有节点共享的状态结构。
 from code_repair.repair_state import RepairState
 from code_repair.trace_store import trace_context, trace_scope
@@ -299,6 +301,7 @@ def llm_propose_patch(
         "previous_validation": state["validation"],
         "previous_adversarial_review": state.get("adversarial_review"),
         "previous_application_error": state.get("error_info") if (state.get("error_info") or {}).get("code") == "patch_invalid" else None,
+        "patch_correction_scope": state.get("patch_correction_scope"),
         "last_error": state["last_error"],
         "user_clarifications": state.get("clarifications", []),
         "verified_tool_outcomes": state.get("tool_resolutions", []),
@@ -339,6 +342,12 @@ def llm_propose_patch(
         "previous_adversarial_review 是上一候选的独立审查结果；按其中 findings 和源码证据定位拒绝原因，"
         "保留公开接口的参数、类型注解和默认值，重新验证，不要仅凭 previous_validation 通过就忽略审查。"
         "每次都必须返回相对于原始基线的完整补丁，不能在上一轮补丁上追加修改。"
+        "若 patch_correction_scope 存在且 ambiguous 为 false，表示程序已把 Git 拒绝定位到失败文件："
+        "此时可以只在一个文件段落里返回 failed_paths 所列文件的修正，写入 fragment_patch 并把 patch_diff 留空，"
+        "程序会保留其余文件原样并在原始基线上重建完整候选；"
+        "fragment_patch 只能包含 failed_paths 中的文件，不能新增、重命名或顺带修改其他文件，"
+        "段落内容仍须相对原始基线。scope 缺失、ambiguous 为 true 或你不确定时，"
+        "必须返回相对原始基线的完整 patch_diff，不要输出 fragment_patch。"
         "返回 JSON 对象，diagnosis、patch_diff 和 question 是字符串，clarification_required 是布尔值，"
         "clarification_reasons 是字符串数组。无歧义时 reason 和 question 留空并返回根因与完整 unified diff；"
         "需要用户澄清时 diagnosis 与 patch_diff 留空。"
@@ -406,19 +415,36 @@ def llm_propose_patch(
 
         call = tool_call
 
+    merged: dict[str, object] = {}
+
     def validate_proposal(result):
         diagnosis = result["diagnosis"]
         patch_diff = result["patch_diff"]
         question = result["question"].strip()
+        fragment = str(result.get("fragment_patch") or "")
+        has_fragment = bool(fragment.strip())
         if question:
-            if diagnosis.strip() or patch_diff.strip():
-                raise ValueError("需要用户澄清时 diagnosis 和 patch_diff 必须留空")
+            if diagnosis.strip() or patch_diff.strip() or has_fragment:
+                raise ValueError("需要用户澄清时 diagnosis 和补丁必须留空")
             update = {"question": question,
                       "clarification_reasons": _clarification_reasons(result)}
         else:
-            if not diagnosis.strip() or not patch_diff.strip():
-                raise ValueError("无需澄清时 diagnosis 和 patch_diff 不能为空")
+            if not diagnosis.strip() or not (patch_diff.strip() or has_fragment):
+                raise ValueError("无需澄清时 diagnosis 和补丁不能为空")
             update = {}
+        if has_fragment:
+            # 片段更正只允许落在 Git 指出的失败文件上；重建结果仍需重新校验哈希与范围。
+            scope = CorrectionScope.from_dict(state.get("patch_correction_scope"))
+            if scope is None:
+                raise ValueError("本轮没有失败片段定位，必须返回相对原始基线的完整补丁")
+            try:
+                rebuilt, record = rebuild_candidate(state.get("patch_diff") or "", fragment, scope)
+            except CorrectionRejected as error:
+                raise ValueError(f"{error}；请返回完整补丁或只修正失败文件") from None
+            merged.clear()
+            merged.update({"patch": rebuilt, "record": record})
+        else:
+            merged.clear()
         if state["case_matches"]:
             assessments = result.get("case_assessments")
             if not isinstance(assessments, list):
@@ -471,11 +497,15 @@ def llm_propose_patch(
     if validated.get("question"):
         return {**validated, **_merge_model_usage(usage, source_context_usage)}
     patch_diff = result["patch_diff"]
+    if merged:
+        # 片段更正只替换失败文件，其余文件逐字取自上一轮候选，然后重新计算哈希。
+        patch_diff = str(merged["patch"])
+        trace("patch.correction", "rebuilt", details=merged["record"])
     from code_repair.patch_format import recount_hunks
     patch_diff, recounted = recount_hunks(patch_diff)
     if recounted:
         trace("patch.format", "recounted", details={"hunks": recounted,
-              "original_sha256": hashlib.sha256(result["patch_diff"].encode("utf-8")).hexdigest(),
+              "original_sha256": hashlib.sha256(str(result.get("patch_diff") or result.get("fragment_patch") or "").encode("utf-8")).hexdigest(),
               "candidate_sha256": hashlib.sha256(patch_diff.encode("utf-8")).hexdigest(),
               "source_content_inferred": False})
     update = {"diagnosis": result["diagnosis"], "patch_diff": patch_diff,
@@ -995,6 +1025,21 @@ def analyze_and_propose_node(state: RepairState, services: RepairServices) -> di
     return update
 
 
+def _correction_scope(state: RepairState, info: Mapping[str, object] | None):
+    """把 Git 失败诊断收敛成可更正的失败文件；无法唯一定位时返回 None。"""
+    detail = str((info or {}).get("message") or "")
+    try:
+        scope = identify_failures(detail, state.get("patch_diff") or "")
+    except CorrectionRejected as error:
+        trace("patch.correction", "scope_unavailable", details={"reason": error.details.get("reason")})
+        return None
+    if scope.ambiguous:
+        trace("patch.correction", "scope_unavailable", details=scope.to_dict())
+        return None
+    trace("patch.correction", "scope_localized", details=scope.to_dict())
+    return scope.to_dict()
+
+
 def apply_patch_node(state: RepairState, services: RepairServices) -> dict[str, object]:
     """应用候选补丁；Git 明确拒绝补丁时恢复基线并有限交回补丁代理纠正。"""
     if not _time_available(state):
@@ -1028,6 +1073,7 @@ def apply_patch_node(state: RepairState, services: RepairServices) -> dict[str, 
                     update.update(
                         status="repairing", attempt_count=state["attempt_count"] + 1,
                         remaining_budget=remaining, validation=None,
+                        patch_correction_scope=_correction_scope(state, update["error_info"]),
                         last_error=f"上一个补丁被 Git 拒绝，已恢复 checkpoint。请根据诊断修正并返回完整 unified diff：{error}",
                     )
                 else:

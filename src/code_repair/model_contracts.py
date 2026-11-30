@@ -143,13 +143,19 @@ class CaseAssessment(Contract):
 class PatchProposal(ClarifiableContract):
     diagnosis: str
     patch_diff: str
+    # 仅当服务端已定位到具体失败文件时允许；由程序在固定基线上重建完整候选。
+    fragment_patch: str = ""
 
     @model_validator(mode="after")
     def validate_proposal(self):
-        if self.clarification_required == bool(self.diagnosis.strip() or self.patch_diff.strip()):
+        if self.clarification_required == bool(
+                self.diagnosis.strip() or self.patch_diff.strip() or self.fragment_patch.strip()):
             raise ValueError("需要澄清时诊断和补丁必须为空；否则两者都必须提供")
-        if not self.clarification_required and (not self.diagnosis.strip() or not self.patch_diff.strip()):
+        if not self.clarification_required and (not self.diagnosis.strip()
+                                                or not (self.patch_diff.strip() or self.fragment_patch.strip())):
             raise ValueError("信息充分时诊断和补丁都必须非空")
+        if self.patch_diff.strip() and self.fragment_patch.strip():
+            raise ValueError("完整补丁与片段更正只能二选一")
         return self
 
 
@@ -268,16 +274,19 @@ def parse_object(text):
 def _corrections_exhausted(rejected, *, exhausted_by):
     """纠错用尽时保留真实失败：区分次数用尽与阶段预算不足，不伪装成成功或静默截断。"""
     last = rejected[-1] if rejected else None
+    issues = (last or {}).get("issues", [])
     message = ("模型输出未通过校验，阶段时间预算不足，已停止纠错" if exhausted_by == "stage_budget"
                else "模型输出未通过校验，纠错次数已用尽")
+    if issues:
+        # 只带最后一条格式问题的说明，便于用户看到真实拒收原因。
+        message += f"：{str(issues[-1].get('message') or '')[:200]}"
     fault = Fault("schema_invalid", message, category="validation",
                   next_action="检查输入与输出契约，补充信息后重试",
-                  issues=(last or {}).get("issues", []),
+                  issues=issues,
                   causes=[item["cause"] for item in rejected][-3:],
                   details={"exhausted_by": exhausted_by, "rejected_count": len(rejected)})
     trace("model.output", "corrections_exhausted", fault=fault, decision="stop",
-          details={"exhausted_by": exhausted_by, "rejected_count": len(rejected),
-                   "last_issues": (last or {}).get("issues", [])})
+          details={"exhausted_by": exhausted_by, "rejected_count": len(rejected), "last_issues": issues})
     return fault
 
 
