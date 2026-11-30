@@ -12,9 +12,18 @@ from code_repair.llm_client import ask_model_with_usage
 from code_repair.model_contracts import Contract, generate_object
 from code_repair.resilience import Fault, run_process, stage_window, trace
 from code_repair.stage_budget import STAGE_REVIEW
+from code_repair.review_evidence import (EVIDENCE_LABELS, blocking_findings, classify_checks,
+                                         evidence_report, prepare_probe_sources, run_probe)
 
 
 ASPECTS = {"boundary_inputs", "behavior_compatibility", "patch_risk"}
+
+
+class ReviewProbe(Contract):
+    """候选反例的可执行探针：程序会在基线与候选副本上各运行一次。"""
+
+    mode: Literal["regression", "invariant"]
+    code: str = Field(min_length=1, max_length=8000)
 
 
 class ReviewCheck(Contract):
@@ -23,6 +32,8 @@ class ReviewCheck(Contract):
     path: str = Field(min_length=1)
     quote: str = Field(min_length=1)
     reasoning: str = Field(min_length=10)
+    # 只有 fail 结论可以附带探针；没有探针的反例只能算模型推断。
+    probe: ReviewProbe | None = None
 
 
 class PatchReview(Contract):
@@ -116,8 +127,17 @@ def _review_patch(state, toolbox, model_call=None):
         if path.endswith(".py"):
             findings.extend(static_findings(before, after_raw, path))
     if findings:
-        return {"approved": False, "summary": "静态审查发现行为或风险变化", "findings": findings,
-                "patch_hash": state["patch_hash"], "checks": [], "reviewer_version": 1}
+        # 本地 AST 规则命中的是静态发现，等级低于真实运行，但同样阻止自动放行。
+        static_checks = [{"aspect": "patch_risk", "verdict": "fail", "reasoning": item,
+                          "evidence": {"kind": "static", "reason": "本地 AST 规则命中"}}
+                         for item in findings]
+        return {"approved": False, "summary": "静态审查发现行为或风险变化",
+                "findings": [f"{item}（{EVIDENCE_LABELS['static']}）" for item in findings],
+                "checks": static_checks, "excluded_findings": [],
+                "evidence": evidence_report(static_checks, [], patch_hash=state["patch_hash"],
+                                            validation=state.get("validation"),
+                                            execution_backend=getattr(toolbox, "execution_backend", None)),
+                "patch_hash": state["patch_hash"], "reviewer_version": 1}
     data = protect_input({"report": state["original_report"], "patch": patch,
                           "sources": sources, "validation": state.get("validation")})
     if len(json.dumps(data, ensure_ascii=False)) > 180_000 or not sources:
@@ -128,7 +148,13 @@ def _review_patch(state, toolbox, model_call=None):
         "behavior_compatibility（接口、原有正常路径、异常及副作用）、patch_risk（范围、安全及测试规避）。"
         "每项必须引用 sources 中实际源码 path 和连续 quote，并解释依据。"
         "有反例为 fail，缺少确认依据为 uncertain，仅有充分依据为 pass。"
-        "三个 aspect 各出现一次。只返回 summary、checks；check 包含 aspect、verdict、path、quote、reasoning。\n"
+        "三个 aspect 各出现一次。只返回 summary、checks；check 包含 aspect、verdict、path、quote、reasoning。"
+        "给出 fail 时可以附带可选字段 probe 把该反例变成可执行证据："
+        "probe.mode 为 regression 表示候选引入基线不存在的行为回退，为 invariant 表示候选仍未满足该不变量；"
+        "probe.code 是只用标准库的 Python 脚本，通过已注入的 SOURCE_ROOT（pathlib.Path）导入被测源码，"
+        "观察到反例时打印一行 COUNTEREXAMPLE，没有观察到就正常结束；"
+        "脚本会在固定基线和候选副本上各运行一次，程序只采信真实输出，不会因为你的描述而放行或拦下补丁。"
+        "无法写出确定性探针时不要编造 probe，直接给出 fail 并说明依据。\n"
         + json.dumps(data, ensure_ascii=False)
     )
     def validate(value):
@@ -140,9 +166,42 @@ def _review_patch(state, toolbox, model_call=None):
             if (not source or not check["quote"].strip()
                     or not any(check["quote"] in text for text in source.values())):
                 raise ValueError("审查引用不在实际源码中")
+            if check.get("probe") and check["verdict"] != "fail":
+                raise ValueError("只有 fail 结论可以附带可执行探针")
     parsed, usage = generate_object(prompt, model_call or ask_model_with_usage, PatchReview, validate=validate)
-    findings = [f"{c['aspect']}: {c['reasoning']}" for c in parsed["checks"] if c["verdict"] != "pass"]
+    checks, probes = classify_checks(parsed["checks"], runner=_probe_runner(state, toolbox))
+    blocking = blocking_findings(checks)
+    findings = [f"{check['aspect']}: {check['reasoning']}"
+                f"（{EVIDENCE_LABELS[(check.get('evidence') or {}).get('kind', 'inferred')]}）"
+                for check in blocking]
+    excluded = [f"{check['aspect']}: {check['reasoning']}（{EVIDENCE_LABELS['refuted']}："
+                f"{(check.get('evidence') or {}).get('reason', '')}）"
+                for check in checks if (check.get("evidence") or {}).get("kind") == "refuted"]
+    evidence = evidence_report(checks, probes, patch_hash=state["patch_hash"],
+                               validation=state.get("validation"),
+                               execution_backend=getattr(toolbox, "execution_backend", None))
     result = {"approved": not findings, "summary": parsed["summary"], "findings": findings,
-              "checks": parsed["checks"], "patch_hash": state["patch_hash"], "reviewer_version": 1, **usage}
+              "checks": checks, "excluded_findings": excluded, "evidence": evidence,
+              "patch_hash": state["patch_hash"], "reviewer_version": 1, **usage}
     trace("review.evidence", "recorded", result=result)
     return result
+
+
+def _probe_runner(state, toolbox):
+    """按需导出基线与候选副本；没有探针时不会创建任何目录或运行进程。"""
+    from pathlib import Path
+
+    prepared: dict[str, object] = {"count": 0}
+
+    def runner(probe):
+        if "baseline" not in prepared:
+            directory = Path(toolbox.workspace_root).parent / f"review-probes-{state['task_id'][:12]}"
+            baseline, candidate = prepare_probe_sources(toolbox.workspace_root,
+                                                        toolbox.checkpoint_revision, directory)
+            prepared.update(baseline=baseline, candidate=candidate, directory=directory)
+        prepared["count"] = int(prepared["count"]) + 1
+        return run_probe(probe, baseline_dir=prepared["baseline"], candidate_dir=prepared["candidate"],
+                         task_dir=Path(prepared["directory"]) / f"probe-{prepared['count']}",
+                         execution_backend=getattr(toolbox, "execution_backend", None))
+
+    return runner
