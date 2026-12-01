@@ -1778,6 +1778,7 @@ class RepairRunner:
 # 就绪探针：只做只读、有界、不付费的检查。公开响应只允许出现状态码，
 # 不返回连接串、路径、账号或任何来自检查异常的原文，避免信息外泄。
 READY_PROBE_TIMEOUT = 2.0
+READY_PROBE_TTL = 2.0
 READY_STATUS_OK = "ok"
 READY_STATUS_UNAVAILABLE = "unavailable"
 READY_STATUS_DEGRADED = "degraded"
@@ -1826,36 +1827,87 @@ def _check_qdrant(runner) -> str:
         return READY_STATUS_DEGRADED
 
 
-def readiness_report(runner, *, timeout: float = READY_PROBE_TIMEOUT) -> tuple[int, dict]:
+class ReadinessProbe:
+    """同一实例同一依赖复用一次在途检查，短期缓存已完成结果。
+
+    就绪端点会被探针高频调用，若每次请求都新建线程并启动 docker info，
+    慢检查会在按时返回后继续在后台累积。这里对每个依赖只保留一个在途
+    检查，并发请求共享它；完成后按 TTL 复用，到期再刷新。TTL 为 0 时
+    等价于每次重新探测，但仍限制同一依赖只有一个在途任务。
+    """
+
+    def __init__(self, ttl: float = READY_PROBE_TTL):
+        self.ttl = max(0.0, ttl)
+        self._lock = Lock()
+        self._slots: dict[str, dict] = {}
+        self._in_flight = 0
+        self._peak_in_flight = 0
+        self.calls: dict[str, int] = {}
+
+    def begin(self, name: str, thunk) -> Event | None:
+        """缓存命中直接返回 None；否则返回本次（或在途）检查的完成事件。"""
+        with self._lock:
+            slot = self._slots.get(name)
+            now = time.monotonic()
+            if slot is not None and slot["done"] and slot["expires_at"] > now:
+                return None
+            if slot is None or slot["done"]:
+                slot = {"done": False, "result": None, "expires_at": 0.0, "event": Event()}
+                self._slots[name] = slot
+                self._in_flight += 1
+                self._peak_in_flight = max(self._peak_in_flight, self._in_flight)
+                self.calls[name] = self.calls.get(name, 0) + 1
+                Thread(target=self._run, args=(name, thunk, slot), daemon=True).start()
+            return slot["event"]
+
+    def result(self, name: str) -> str | None:
+        with self._lock:
+            slot = self._slots.get(name)
+            if slot is not None and slot["done"]:
+                return slot["result"]
+        return None
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {"calls": dict(self.calls), "in_flight": self._in_flight,
+                    "peak_in_flight": self._peak_in_flight}
+
+    def _run(self, name: str, thunk, slot: dict) -> None:
+        try:
+            result = thunk()
+        except BaseException:
+            result = READY_STATUS_UNAVAILABLE
+        with self._lock:
+            slot["done"] = True
+            slot["result"] = result
+            slot["expires_at"] = time.monotonic() + self.ttl
+            self._in_flight -= 1
+        slot["event"].set()
+
+
+def readiness_report(runner, *, timeout: float = READY_PROBE_TIMEOUT,
+                     probe: ReadinessProbe | None = None) -> tuple[int, dict]:
     """并发执行只读探针，返回 (http_status, payload)。
 
-    每项在独立 daemon 线程运行，主线程按总 deadline 收口；超时、异常一律
+    每个依赖各一个在途检查，主线程按总 deadline 收口；超时、异常一律
     映射成固定状态码。必需服务失败 -> 503，可降级服务异常仍可 200。
     """
     checks: dict[str, str] = {}
     required = {"database": _check_database, "scheduler": _check_scheduler, "docker": _check_docker}
     optional = {"qdrant": _check_qdrant}
     deadline = time.monotonic() + max(0.05, timeout)
+    probe = probe or ReadinessProbe()
 
-    def run(name, probe, box):
-        try:
-            box[name] = probe(runner)
-        except BaseException:
-            box[name] = READY_STATUS_UNAVAILABLE
-
-    box: dict[str, str] = {}
-    threads = []
-    for name, probe in {**required, **optional}.items():
-        worker = Thread(target=run, args=(name, probe, box), daemon=True)
-        worker.start()
-        threads.append(worker)
-    for worker in threads:
-        worker.join(max(0.0, deadline - time.monotonic()))
+    events = {name: probe.begin(name, lambda check=check: check(runner))
+              for name, check in {**required, **optional}.items()}
+    for event in events.values():
+        if event is not None:
+            event.wait(max(0.0, deadline - time.monotonic()))
 
     for name in required:
-        checks[name] = box.get(name, READY_STATUS_UNAVAILABLE)
+        checks[name] = probe.result(name) or READY_STATUS_UNAVAILABLE
     for name in optional:
-        checks[name] = box.get(name, READY_STATUS_DEGRADED)
+        checks[name] = probe.result(name) or READY_STATUS_DEGRADED
 
     healthy = all(checks[name] in (READY_STATUS_OK, READY_STATUS_SKIPPED) for name in required)
     status = READY_STATUS_OK if healthy else READY_STATUS_UNAVAILABLE
@@ -1901,6 +1953,9 @@ def create_app(data_root: Path | None = None):
 
     app = FastAPI(title="Code Repair Workbench", lifespan=lifespan)
     app.state.runner = runner
+    # 同一服务实例复用一个探针，使并发就绪请求共享在途检查并按 TTL 复用结果。
+    readiness_probe = ReadinessProbe()
+    app.state.readiness_probe = readiness_probe
 
     @app.exception_handler(Fault)
     async def fault_response(request, error):
@@ -2131,7 +2186,7 @@ def create_app(data_root: Path | None = None):
     @app.get("/api/ready")
     def ready():
         # 就绪探针：只读、有界、不调用模型；公开响应仅含状态码。
-        code, payload = readiness_report(runner)
+        code, payload = readiness_report(runner, probe=readiness_probe)
         return JSONResponse(status_code=code, content=payload)
 
     @app.post("/api/client-errors", status_code=202)
