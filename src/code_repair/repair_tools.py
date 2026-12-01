@@ -460,8 +460,25 @@ def read_code(
     }
 
 
-def _parse_rg_output(output: str, workspace_root: Path, max_results: int) -> tuple[list[dict[str, object]], bool]:
-    """解析 rg 的无标题文本输出，返回匹配项和是否达到数量上限。"""
+# 文本搜索的执行边界：结果条数上限之外，再限制输出量、枚举文件数、单文件与
+# 总扫描字节和耗时，避免高频词或超大仓库把内存和线程拖住。超限时返回截断原因，
+# 由调用方决定是否继续缩小范围，而不是静默返回不完整结果。
+_SEARCH_MAX_OUTPUT_BYTES = 2_000_000
+_SEARCH_MAX_FILES = 5_000
+_SEARCH_MAX_FILE_BYTES = 1_000_000
+_SEARCH_MAX_SCAN_BYTES = 50_000_000
+_SEARCH_MAX_SECONDS = 5.0
+
+
+def _parse_rg_output(
+    output: str, workspace_root: Path, max_results: int,
+) -> tuple[list[dict[str, object]], bool, str | None]:
+    """解析 rg 的无标题文本输出，返回匹配项、是否截断及原因。"""
+    reason: str | None = None
+    encoded = output.encode("utf-8", errors="replace")
+    if len(encoded) > _SEARCH_MAX_OUTPUT_BYTES:
+        output = encoded[:_SEARCH_MAX_OUTPUT_BYTES].decode("utf-8", errors="replace")
+        reason = "output_limit"
     matches: list[dict[str, object]] = []
     for line in output.splitlines():
         parts = line.split(":", 3)
@@ -478,24 +495,53 @@ def _parse_rg_output(output: str, workspace_root: Path, max_results: int) -> tup
             "text": protect_input(parts[3]),
         })
         if len(matches) >= max_results:
-            return matches, True
-    return matches, False
+            return matches, True, reason or "max_results"
+    return matches, reason is not None, reason
 
 
 def _fallback_search(
     query: str, search_path: Path, workspace_root: Path, max_results: int,
-) -> tuple[list[dict[str, object]], bool]:
-    """在系统没有 rg 时逐个读取 UTF-8 文件完成文本搜索。"""
-    files = [search_path] if search_path.is_file() else [
-        path for path in search_path.rglob("*") if path.is_file() and ".git" not in path.parts
-    ]
+) -> tuple[list[dict[str, object]], bool, str | None]:
+    """在系统没有 rg 时逐个读取 UTF-8 文件完成文本搜索，并限制扫描规模。"""
+    if search_path.is_file():
+        candidates = [search_path]
+        over_files = False
+    else:
+        candidates = []
+        over_files = False
+        for path in search_path.rglob("*"):
+            if not path.is_file() or ".git" in path.parts:
+                continue
+            if len(candidates) >= _SEARCH_MAX_FILES:
+                over_files = True
+                break
+            candidates.append(path)
     matches: list[dict[str, object]] = []
-    for file_path in files:
+    scanned = 0
+    started = time.monotonic()
+    reason: str | None = "file_limit" if over_files else None
+    for file_path in candidates:
         if protected_file(file_path, workspace_root):
             continue
+        if time.monotonic() - started > _SEARCH_MAX_SECONDS:
+            reason = "time_limit"
+            break
+        if scanned >= _SEARCH_MAX_SCAN_BYTES:
+            reason = "scan_limit"
+            break
         try:
-            lines = file_path.read_text(encoding="utf-8-sig").splitlines()
-        except (OSError, UnicodeDecodeError) as error:
+            with file_path.open("rb") as handle:
+                raw = handle.read(_SEARCH_MAX_FILE_BYTES + 1)
+        except OSError as error:
+            error_info(error, operation="code.search.skip_file")
+            continue
+        if len(raw) > _SEARCH_MAX_FILE_BYTES:
+            reason = reason or "file_limit"
+            raw = raw[:_SEARCH_MAX_FILE_BYTES]
+        scanned += len(raw)
+        try:
+            lines = raw.decode("utf-8-sig").splitlines()
+        except UnicodeDecodeError as error:
             error_info(error, operation="code.search.skip_file")
             continue
         for line_number, line in enumerate(lines, start=1):
@@ -509,8 +555,8 @@ def _fallback_search(
                 "text": protect_input(line),
             })
             if len(matches) >= max_results:
-                return matches, True
-    return matches, False
+                return matches, True, reason or "max_results"
+    return matches, reason is not None, reason
 
 
 def search_code(
@@ -528,12 +574,15 @@ def search_code(
     search_path = _workspace_path(workspace_root, path)
     rg_path = shutil.which("rg")
     if rg_path is None:
-        matches, truncated = _fallback_search(query, search_path, workspace_root, max_results)
-        return {"query": query, "matches": matches, "truncated": truncated, "engine": "python"}
+        matches, truncated, reason = _fallback_search(query, search_path, workspace_root, max_results)
+        return {"query": query, "matches": matches, "truncated": truncated,
+                "truncation_reason": reason, "engine": "python"}
 
     search_argument = "." if search_path == workspace_root.resolve() else _relative_path(workspace_root, search_path)
     completed = run_process(
-        [rg_path, "--fixed-strings", "--line-number", "--column", "--no-heading", "--color", "never", "--", query, search_argument],
+        [rg_path, "--fixed-strings", "--line-number", "--column", "--no-heading", "--color", "never",
+         f"--max-count={max_results}", f"--max-filesize={_SEARCH_MAX_FILE_BYTES}",
+         "--", query, search_argument],
         cwd=workspace_root,
         capture_output=True,
         text=True,
@@ -545,10 +594,11 @@ def search_code(
     if completed.returncode not in (0, 1):
         detail = completed.stderr.strip() or "rg 搜索失败"
         raise RepairToolError(detail)
-    matches, truncated = _parse_rg_output(completed.stdout, workspace_root, max_results)
+    matches, truncated, reason = _parse_rg_output(completed.stdout, workspace_root, max_results)
     if not truncated and len(matches) == max_results:
-        truncated = True
-    return {"query": query, "matches": matches, "truncated": truncated, "engine": "rg"}
+        truncated, reason = True, reason or "max_results"
+    return {"query": query, "matches": matches, "truncated": truncated,
+            "truncation_reason": reason, "engine": "rg"}
 
 
 def _validated_vector(values: Sequence[float], name: str) -> list[float]:
