@@ -189,6 +189,48 @@ def apply_correction(plan, correction: str):
     return updated
 
 
+def validate_confirmed_plan(plan, task_input):
+    """Accept only an unbound preview plan that matches the frozen task input."""
+    if not verify_plan(plan):
+        raise ValueError("已确认计划摘要与内容不一致，不能作为提交依据")
+    if plan.get("task_id") is not None or plan.get("execution_manifest_sha256") is not None:
+        raise ValueError("只能提交未绑定任务的预览计划")
+    if plan.get("bound_to"):
+        raise ValueError("已绑定执行清单的计划不能作为新任务的确认版本")
+    if plan.get("verification_commands", {}).get("will_execute_now") is not False:
+        raise ValueError("计划阶段不得声明执行命令")
+    expected = digest(frozen_projection(task_input))
+    if plan.get("input_sha256") != expected:
+        raise ValueError("任务输入已变化，请重新生成计划后再确认")
+    return plan
+
+
+def bind_confirmed_plan(plan, *, task_id, manifest_sha256, confirmed_at):
+    """Bind a user-confirmed preview plan to the persisted task evidence."""
+    bound = dict(plan)
+    bound["task_id"] = task_id
+    bound["execution_manifest_sha256"] = manifest_sha256
+    bound["bound_to"] = "user_confirmed_frozen_execution_manifest"
+    bound["confirmed_at"] = confirmed_at
+    bound["user_confirmed_plan_sha256"] = plan["plan_sha256"]
+    bound["plan_sha256"] = digest(
+        {key: value for key, value in bound.items() if key != "plan_sha256"})
+    return bound
+
+
+def verify_bound_plan(plan, *, task_id, manifest_sha256):
+    """Check a stored confirmed plan before returning it as task evidence."""
+    if not verify_plan(plan):
+        raise ValueError("已确认计划摘要与内容不一致")
+    if plan.get("task_id") != task_id:
+        raise ValueError("已确认计划与任务标识不一致")
+    if plan.get("execution_manifest_sha256") != manifest_sha256:
+        raise ValueError("已确认计划与执行清单摘要不一致")
+    if plan.get("bound_to") != "user_confirmed_frozen_execution_manifest":
+        raise ValueError("计划不是用户确认的持久化版本")
+    return plan
+
+
 def plan_for_manifest(manifest, *, task_id=None, manifest_sha256=None):
     """Rebuild a plan from a frozen execution manifest, bound to its evidence.
 

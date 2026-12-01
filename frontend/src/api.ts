@@ -80,6 +80,7 @@ export function taskPayload(draft: TaskDraft) {
     language: draft.language, test_command: draft.testCommand, reproduce_command: draft.reproduceCommand,
     regression_command: draft.regressionCommand || "",
     error_report: draft.errorReport, test_target: draft.testTarget,
+    ...(draft.confirmedPlan ? { confirmed_plan: draft.confirmedPlan } : {}),
   };
 }
 

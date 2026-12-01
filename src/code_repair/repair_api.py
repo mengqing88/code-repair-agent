@@ -141,8 +141,9 @@ from code_repair.diagnostics import diagnostic_scope, process_evidence, record_e
 from code_repair.execution_manifest import (SnapshotKnowledge, freeze as freeze_execution_manifest,
                                 task_configuration, verify as verify_execution_manifest)
 from code_repair.business_scope import require_software_request
-from code_repair.repair_plan import (apply_correction, build_plan, plan_for_manifest,
-                                      verify_plan)
+from code_repair.repair_plan import (apply_correction, bind_confirmed_plan, build_plan,
+                                      frozen_projection, plan_for_manifest,
+                                      validate_confirmed_plan, verify_bound_plan, verify_plan)
 from code_repair.project_conventions import accept_conventions, snapshot
 from code_repair.language_support import (detect_language, detect_project_language, normalize_language, split_command,
                               validate_execution_commands)
@@ -189,11 +190,15 @@ class TaskInput(BaseModel):
     runtime_seconds: float = Field(default=1200.0, gt=0, le=3600, allow_inf_nan=False)
     # 可选：由操作者逐条选择的项目约定；仓库文档里的同类文字不会自动进入这里。
     conventions: list[ConventionInput] = Field(default_factory=list, max_length=16)
+    # W01：操作者确认过的只读计划版本；服务端校验摘要与输入绑定后随任务持久化。
+    confirmed_plan: dict | None = Field(default=None)
 
     @model_validator(mode="after")
     def validate_input(self):
         if not self.error_report.strip():
             raise ValueError("错误报告不能为空")
+        if self.confirmed_plan is not None and len(json.dumps(self.confirmed_plan, ensure_ascii=False)) > 40_000:
+            raise ValueError("已确认计划过大")
         if self.source_type == "pasted_code" and not self.code_text.strip():
             raise ValueError("代码不能为空")
         if (self.source_type != "pasted_code" and not self.path.strip() and self.file_content is None
@@ -1173,6 +1178,11 @@ class RepairRunner:
         # Scope is checked before user knowledge lookup, source reads, and worker submission.
         require_software_request(request.error_report, request.test_target, request.code_text,
                                  request.path, request.file_name, source_type=request.source_type)
+        if request.confirmed_plan is not None:
+            try:
+                validate_confirmed_plan(request.confirmed_plan, request.model_dump())
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from error
         key = key or uuid4().hex
         if not 8 <= len(key) <= 128 or not all(c.isalnum() or c in "-_" for c in key):
             raise HTTPException(422, "幂等键需为 8–128 位字母、数字、连字符或下划线")
@@ -1285,6 +1295,10 @@ class RepairRunner:
         }
         knowledge = self.knowledge_for_user(user_id) if user_id else self.knowledge
         manifest, manifest_hash = freeze_execution_manifest(task, directory, request_input, knowledge)
+        if request.confirmed_plan is not None:
+            task["config"]["confirmed_plan"] = bind_confirmed_plan(
+                request.confirmed_plan, task_id=task_id, manifest_sha256=manifest_hash,
+                confirmed_at=task["created_at"])
         try:
             self.store.create_once(task, key, request_input, user_id)
         except sqlite3.IntegrityError:
@@ -2437,12 +2451,17 @@ def create_app(data_root: Path | None = None):
         task = runner.store.get_owned(task_id, request.state.user["id"])
         directory = runner.store.root / "tasks" / task_id
         manifest = verify_execution_manifest(task, directory)
+        manifest_hash = task["config"]["execution_manifest_hash"]
+        stored = task["config"].get("confirmed_plan")
         try:
-            plan = plan_for_manifest(manifest, task_id=task_id,
-                                     manifest_sha256=task["config"]["execution_manifest_hash"])
+            if stored is not None:
+                plan = verify_bound_plan(stored, task_id=task_id, manifest_sha256=manifest_hash)
+            else:
+                plan = plan_for_manifest(manifest, task_id=task_id, manifest_sha256=manifest_hash)
         except (ValueError, KeyError) as error:
             raise HTTPException(422, str(error)) from error
-        return {"plan": plan, "sha256": task["config"]["execution_manifest_hash"]}
+        return {"plan": plan, "sha256": manifest_hash,
+                "user_confirmed": stored is not None}
 
     @app.post("/api/tasks/{task_id}/replay")
     def task_replay(task_id: str, request: Request):

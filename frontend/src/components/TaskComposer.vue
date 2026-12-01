@@ -7,7 +7,7 @@ import { fileBase64, readProjectFolder, validateArchive } from "../project-uploa
 
 // draft：父组件提供的表单草稿；emit：通知父组件确认已校验的输入。
 const draft = defineModel<TaskDraft>({ required: true });
-const emit = defineEmits<{ submit: [] }>();
+const emit = defineEmits<{ submit: [payload: TaskDraft] }>();
 const error = ref("");
 const fileInput = ref<HTMLInputElement | null>(null);
 const folderInput = ref<HTMLInputElement | null>(null);
@@ -122,11 +122,12 @@ const plan = ref<RepairPlan | null>(null);
 const planError = ref("");
 const previewing = ref(false);
 const correction = ref("");
+const confirmedPlan = ref<RepairPlan | null>(null);
 const complexityLabel = computed(() => ({
   simple: "清晰单缺陷", ambiguous: "含歧义需求", cross_module: "跨模块任务",
 })[plan.value?.complexity || "simple"]);
 const planInputKey = computed(() => JSON.stringify(planPayload(draft.value)));
-watch(planInputKey, () => { plan.value = null; correction.value = ""; });
+watch(planInputKey, () => { plan.value = null; correction.value = ""; confirmedPlan.value = null; });
 
 async function preview(value = "") {
   if (reading.value || previewing.value) return;
@@ -137,9 +138,15 @@ async function preview(value = "") {
     const result = await previewPlan(draft.value, value ? plan.value : null, value);
     plan.value = result.plan;
     correction.value = "";
+    confirmedPlan.value = null;
   } catch (cause) {
     planError.value = cause instanceof Error ? cause.message : "计划预览失败。";
   } finally { previewing.value = false; }
+}
+function confirmPlan() {
+  if (!plan.value) { planError.value = "请先生成计划再确认。"; return; }
+  confirmedPlan.value = plan.value;
+  planError.value = "";
 }
 
 /** 检查必需输入，确认后由父组件提交给本地 Python 服务。 */
@@ -174,9 +181,11 @@ function submit() {
     error.value = "请为非 Python 或未确定语言的任务填写固定复现命令和测试命令。";
   } else if (!inferProject && !["python", "javascript", "typescript"].includes(effectiveLanguage.value) && !draft.value.regressionCommand?.trim()) {
     error.value = "请填写独立回归命令，使用 {test_file} 和 {report_file} 输出 JUnit 报告。";
+  } else if (plan.value && confirmedPlan.value?.plan_sha256 !== plan.value.plan_sha256) {
+    error.value = "请先确认当前计划，或重新生成计划后再提交。";
   } else {
     error.value = "";
-    emit("submit");
+    emit("submit", { ...draft.value, confirmedPlan: confirmedPlan.value });
   }
 }
 </script>
@@ -399,6 +408,10 @@ function submit() {
         </button>
       </div>
       <p class="input-hint mono">计划摘要 {{ plan.plan_sha256 }}</p>
+      <button type="button" class="button subtle" :disabled="confirmedPlan?.plan_sha256 === plan.plan_sha256" @click="confirmPlan">
+        {{ confirmedPlan?.plan_sha256 === plan.plan_sha256 ? "已确认此计划" : "确认此计划" }}
+      </button>
+      <p v-if="confirmedPlan" class="input-hint mono">已确认摘要 {{ confirmedPlan.plan_sha256 }}</p>
     </div>
     <p v-if="planError" class="error-message" role="alert">{{ planError }}</p>
     <p v-if="error" class="error-message" role="alert">{{ error }}</p>

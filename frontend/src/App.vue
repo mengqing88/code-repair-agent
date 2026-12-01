@@ -214,8 +214,8 @@ function newTask() {
   error.value = ""; page.value = "new"; remember(null);
   announcement.value = "已开始新任务。";
 }
-function prepareTask() {
-  preparedTask.value = { ...draft.value };
+function prepareTask(payload: TaskDraft) {
+  preparedTask.value = { ...payload };
   error.value = ""; page.value = "prepared";
 }
 function schedule() {
@@ -492,6 +492,7 @@ onUnmounted(() => { generation++; clearTimeout(poll); closeTaskStream(); window.
           <div><dt>语言</dt><dd>{{ preparedTask.language }}</dd></div>
           <div v-if="preparedTask.revision && preparedTask.sourceType === 'git_repository'"><dt>固定版本</dt><dd class="mono">{{ preparedTask.revision }}</dd></div>
           <div><dt>测试命令</dt><dd class="mono">{{ preparedTask.testCommand || (preparedTask.language === 'python' ? `pytest ${preparedTask.testTarget || '.'}` : '未配置') }}</dd></div>
+          <div v-if="preparedTask.confirmedPlan"><dt>已确认计划</dt><dd class="mono">{{ preparedTask.confirmedPlan.plan_sha256 }}</dd></div>
         </dl>
         <div class="report-preview"><span class="eyebrow">错误报告</span><p>{{ preparedTask.errorReport }}</p></div>
         <p class="preview-notice"><span class="status-dot" />代码将在任务副本中执行。请使用可信代码；未收集到测试不会判为通过。</p>

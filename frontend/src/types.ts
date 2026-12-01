@@ -19,6 +19,8 @@ export interface TaskDraft {
   testCommand: string;
   reproduceCommand: string;
   regressionCommand?: string;
+  /** 用户在提交前明确确认的只读计划版本；未预览时不发送。 */
+  confirmedPlan?: RepairPlan | null;
 }
 
 /** 服务端按冻结配置生成的只读修复计划；报告文本只作为不可信数据。 */
@@ -55,6 +57,8 @@ export interface RepairPlan {
   report_is_untrusted_data: boolean;
   input_was_redacted?: boolean;
   bound_to?: string;
+  confirmed_at?: string;
+  user_confirmed_plan_sha256?: string;
 }
 
 export interface PlanPreview {
