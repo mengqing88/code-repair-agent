@@ -580,6 +580,52 @@ class TaskStore(ProgressStore):
             next_cursor = self._cursor_encode(last[3], last[0])
         return {"tasks": tasks, "next_cursor": next_cursor}
 
+    def _active_slots(self, db, user_id, exclude_task_id):
+        """在 SQLite 内统计该账号除指定任务外的活跃占位。
+
+        活跃 = 非终态且不是「未被领取的排队任务」；已领取但尚未执行
+        （execution=queued 且 run_id 非空）也计入，避免空闲 worker 同时
+        领取同一账号多个任务而越过活跃上限。排除当前任务本身，避免待审核
+        任务因自身占位而永远无法被重新领取。
+        """
+        from code_repair.account_quota import TERMINAL_STATUSES
+        marks = ",".join("?" for _ in TERMINAL_STATUSES)
+        row = db.execute(
+            f"""SELECT COUNT(*) FROM (
+                    SELECT json_extract(t.payload,'$.execution') AS ex,
+                           json_extract(t.payload,'$.state.status') AS st,
+                           json_extract(t.payload,'$.progress.run_id') AS rid
+                    FROM tasks t JOIN task_owners o ON o.task_id=t.id
+                    WHERE o.user_id=? AND t.id!=?
+                )
+                WHERE st NOT IN ({marks})
+                  AND NOT (ex='queued' AND st='queued' AND rid IS NULL)""",
+            (user_id, exclude_task_id, *TERMINAL_STATUSES)).fetchone()
+        return int(row[0] or 0)
+
+    def claim(self, task_id):
+        """领取排队任务；账号活跃已达上限时保持排队，不影响其他账号。"""
+        from code_repair.account_quota import configured_quota
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT payload FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if row is None:
+                return None, None
+            task = json.loads(row[0])
+            progress = task.get("progress")
+            if progress is None:
+                return task, None
+            if task["execution"] != "queued" or progress["run_id"] is not None:
+                return None, None
+            owner = db.execute("SELECT user_id FROM task_owners WHERE task_id=?", (task_id,)).fetchone()
+            if owner is not None and self._active_slots(db, owner[0], task_id) >= configured_quota().active_limit:
+                return None, None
+            run_id = uuid4().hex
+            self.allocate_epoch(db, task)
+            progress["run_id"] = run_id
+            self._write(db, task, expected_run=None)
+            return task, run_id
+
     def create_once(self, task, key, parameters, user_id=None):
         from code_repair.account_quota import configured_quota, decide
         with self.connect() as db:

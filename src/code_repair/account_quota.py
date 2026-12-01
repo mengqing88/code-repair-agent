@@ -46,7 +46,15 @@ def configured_quota() -> AccountQuota:
 
 
 def is_queued(task: dict) -> bool:
-    return task.get("execution") == "queued" and task.get("state", {}).get("status") == "queued"
+    """真正未开始的排队任务：已领取（run_id 非空）但尚未执行的不算排队。
+
+    否则空闲 worker 同时领取同一账号多个任务时，占位统计会把它们继续当作
+    排队任务，从而绕过活跃上限。
+    """
+    progress = task.get("progress") or {}
+    return (task.get("execution") == "queued"
+            and task.get("state", {}).get("status") == "queued"
+            and progress.get("run_id") is None)
 
 
 def occupies(task: dict) -> bool:
