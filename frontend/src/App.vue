@@ -4,6 +4,7 @@ import type { BudgetKind, RepairTask, ReviewRecord, TaskDraft, TaskTracePage } f
 import { statusLabels } from "./types";
 import { ApiError, createTask, getRequest, getTask, reviewTask, clarifyTask, extendTaskBudget, authorizeTool, resolveToolOutcome as resolveToolOutcomeApi, taskFingerprint, getSession, logout, setApiSession, type BudgetExtensionRequest, type Session, type User } from "./api";
 import { subscribeTask, type StreamState } from "./task-stream";
+import { buildTimeline, outcomeLabel } from "./task-timeline";
 import { MAX_TOKEN_BUDGET_GRANT, tokenBudgetExtensionBlocker, validTokenBudgetGrant } from "./task-budget";
 import AppIcon from "./components/AppIcon.vue";
 import TaskComposer from "./components/TaskComposer.vue";
@@ -45,6 +46,7 @@ let snapshotVersion = 0;
 const streamState = ref<StreamState>("closed");
 const reviewUnknown = ref(false);
 const liveEvents = ref<string[]>([]);
+const traceEvents = ref<Record<string, unknown>[]>([]);
 const pendingKey = computed(() => `repair-pending-request:${user.value?.id}`);
 const pending = ref<{ key: string; fingerprint: string } | null>(null);
 function savePending(value: typeof pending.value) {
@@ -65,7 +67,7 @@ function clientError(event: Event) {
 }
 function showTask(result: RepairTask) {
   if (task.value?.state.task_id !== result.state.task_id) {
-    closeTaskStream(); liveEvents.value = []; traceCursor = 0;
+    closeTaskStream(); liveEvents.value = []; traceEvents.value = []; traceCursor = 0;
     pendingBudgetGrant.value = loadBudgetGrant(result.state.task_id);
     budgetTokens.value = pendingBudgetGrant.value?.tokens ?? null;
     budgetReason.value = pendingBudgetGrant.value?.reason ?? "";
@@ -123,6 +125,7 @@ function closeTaskStream() {
 let traceCursor = 0;
 function addLiveEvents(page: TaskTracePage) {
   traceCursor = page.next_cursor;
+  traceEvents.value = [...traceEvents.value, ...page.events];
   const labels = page.events.map(record => {
     const agent = typeof record.agent_label === "string" ? record.agent_label : "";
     const operation = typeof record.operation === "string" ? record.operation : "trace";
@@ -154,6 +157,7 @@ function emptyDraft(): TaskDraft {
 }
 const draft = ref<TaskDraft>(emptyDraft());
 const running = computed(() => task.value !== null && task.value.execution !== "idle");
+const timeline = computed(() => buildTimeline(task.value, traceEvents.value));
 const budgetLabels: Record<BudgetKind, string> = {
   runtime: "时间预算耗尽",
   tokens: "模型 Token 预算耗尽",
@@ -205,7 +209,7 @@ function newTask() {
   generation++;
   pollFailures = 0;
   clearTimeout(poll);
-  closeTaskStream(); liveEvents.value = []; traceCursor = 0;
+  closeTaskStream(); liveEvents.value = []; traceEvents.value = []; traceCursor = 0;
   draft.value = emptyDraft(); preparedTask.value = null; task.value = null;
   error.value = ""; page.value = "new"; remember(null);
   announcement.value = "已开始新任务。";
@@ -390,7 +394,7 @@ async function decideToolAuthorization(id: string, decision: "approved" | "rejec
   finally { busy.value = false; }
 }
 function clearPrivateState() {
-  generation++; clearTimeout(poll); closeTaskStream(); pollFailures = 0; liveEvents.value = []; traceCursor = 0;
+  generation++; clearTimeout(poll); closeTaskStream(); pollFailures = 0; liveEvents.value = []; traceEvents.value = []; traceCursor = 0;
   task.value = null; preparedTask.value = null; draft.value = emptyDraft(); pending.value = null;
   budgetTokens.value = null; budgetReason.value = ""; pendingBudgetGrant.value = null;
   busy.value = false; refreshing.value = false; reviewUnknown.value = false;
@@ -500,6 +504,18 @@ onUnmounted(() => { generation++; clearTimeout(poll); closeTaskStream(); window.
         <section class="panel prepared-panel task-progress" aria-live="polite">
           <div class="section-heading"><h2>{{ task.review?.decision === 'rejected' && !running ? '已拒绝补丁' : taskStatusLabel }}</h2><span class="badge neutral">{{ task.execution === 'queued' ? '队列中' : running ? '执行中' : '已暂停或结束' }}</span></div>
           <p class="mono">任务 {{ task.state.task_id }} · {{ task.source_label }}</p>
+          <div v-if="timeline" class="stage-timeline" aria-label="阶段时间线">
+            <span class="eyebrow">阶段时间线</span>
+            <ol class="stage-list">
+              <li v-for="stage in timeline.stages" :key="stage.name" :class="['stage-item', stage.outcome]">
+                <span class="stage-name">{{ stage.label }}</span>
+                <span class="badge neutral">{{ outcomeLabel(stage.outcome) }}</span>
+              </li>
+            </ol>
+            <p class="preview-notice">下一步：{{ timeline.nextAction }}</p>
+            <p v-if="timeline.usageIncomplete" class="muted">用量或费用仅含已观测部分。</p>
+            <p v-if="timeline.errorCode" class="mono muted">错误码 {{ timeline.errorCode }}</p>
+          </div>
           <p>自动执行 {{ task.state.elapsed_seconds.toFixed(1) }} 秒 · 重试 {{ task.state.attempt_count }} 次 · 剩余 {{ task.state.remaining_budget.tokens.toLocaleString() }} tokens</p>
           <p v-if="recoveryText" class="preview-notice">{{ recoveryText }}</p>
           <p v-if="task.state.question" class="preview-notice">{{ task.state.question }}</p>
@@ -558,3 +574,15 @@ onUnmounted(() => { generation++; clearTimeout(poll); closeTaskStream(); window.
     <div class="visually-hidden" role="status" aria-live="polite">{{ announcement }}</div>
   </div>
 </template>
+
+<style scoped>
+.stage-timeline { margin: 0.5rem 0; }
+.stage-list { list-style: none; margin: 0.5rem 0; padding: 0; display: grid; gap: 0.35rem; }
+.stage-item { display: flex; justify-content: space-between; align-items: center;
+  padding: 0.35rem 0.6rem; border: 1px solid var(--line, #d8dee9); border-radius: 6px; }
+.stage-item.passed { border-color: #2f9e44; }
+.stage-item.failed { border-color: #e03131; }
+.stage-item.unknown { border-style: dashed; }
+.stage-item.not_run { opacity: 0.55; }
+.stage-name { font-weight: 500; }
+</style>
