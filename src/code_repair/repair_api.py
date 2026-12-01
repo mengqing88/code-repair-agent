@@ -750,6 +750,51 @@ def reconcile_review(task, root):
     return False
 
 
+class TaskStreamCache:
+    """多连接共享的任务快照与 Trace 页短 TTL 缓存。
+
+    同一任务的多个 SSE 连接在轮询周期内复用同一次读取，读取量不再随连接数
+    线性增长；每条连接仍自行校验会话与任务归属，并按自己的游标续读。缓存只
+    保存最近结果，数据库与 Trace 仍是重连和重启后的持久来源。
+    """
+
+    def __init__(self, ttl: float = 0.4, capacity: int = 8):
+        self.ttl = ttl
+        self.capacity = capacity
+        self._lock = Lock()
+        self._tasks: dict[str, tuple[float, dict]] = {}
+        self._pages: dict[tuple[str, int], tuple[float, dict]] = {}
+        self.stats = {"task_reads": 0, "task_hits": 0, "trace_reads": 0, "trace_hits": 0}
+
+    def task(self, task_id: str, loader):
+        with self._lock:
+            hit = self._tasks.get(task_id)
+            if hit is not None and time.monotonic() - hit[0] < self.ttl:
+                self.stats["task_hits"] += 1
+                return hit[1]
+        snapshot = loader()
+        with self._lock:
+            self._tasks[task_id] = (time.monotonic(), snapshot)
+            self.stats["task_reads"] += 1
+            while len(self._tasks) > self.capacity:
+                self._tasks.pop(next(iter(self._tasks)), None)
+        return snapshot
+
+    def page(self, key: tuple[str, int], loader):
+        with self._lock:
+            hit = self._pages.get(key)
+            if hit is not None and time.monotonic() - hit[0] < self.ttl:
+                self.stats["trace_hits"] += 1
+                return hit[1]
+        page = loader()
+        with self._lock:
+            self.stats["trace_reads"] += 1
+            self._pages[key] = (time.monotonic(), page)
+            while len(self._pages) > self.capacity:
+                self._pages.pop(next(iter(self._pages)), None)
+        return page
+
+
 class RepairRunner:
     def __init__(self, root: Path):
         self.store = TaskStore(root)
@@ -774,6 +819,7 @@ class RepairRunner:
         self.submit_lock = Lock()
         self.service_lock = ServiceLock(self.store.root)
         self.accounts = self.store.accounts
+        self.stream_cache = TaskStreamCache()
 
     def knowledge_for_user(self, user_id):
         return KnowledgeBase(
@@ -2429,12 +2475,19 @@ def create_app(data_root: Path | None = None):
             raise HTTPException(422, str(error)) from error
 
         def read_update(position):
-            # Long-lived connections must also stop after logout/session expiry.
+            # 每条连接仍校验自己的会话与任务归属；任务快照与 Trace 页在多连接间共享。
             user = runner.accounts.session(request.cookies.get(SESSION_COOKIE))
             if user["id"] != user_id:
                 raise HTTPException(401, "账号已切换，请重新登录")
-            task = runner.task_with_pending_operations(runner.store.get_owned(task_id, user_id))
-            return task, read_trace_page(path, cursor=position, limit=100)
+            if runner.accounts.owner(task_id) != user_id:
+                raise HTTPException(404, "任务不存在")
+            task = runner.stream_cache.task(
+                task_id,
+                lambda: runner.task_with_pending_operations(runner.store.get(task_id)))
+            page = runner.stream_cache.page(
+                (os.fspath(path), position),
+                lambda: read_trace_page(path, cursor=position, limit=100))
+            return task, page
 
         def event(name, payload, event_id=None):
             lines = []
