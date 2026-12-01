@@ -203,3 +203,20 @@ export const budgets = [
   { label: "模型 Token", value: "20,000", unit: "", caption: "输入与输出合计" },
   { label: "费用上限", value: "0.10", unit: "元", caption: "人民币" },
 ] as const;
+
+/** 任务摘要：列表接口只返回 ID、状态、时间与安全来源字段，不含源码、日志、补丁或宿主路径。 */
+export interface TaskSummary {
+  task_id: string;
+  status: string;
+  execution: "queued" | "running" | "idle";
+  created_at: string;
+  updated_at: string;
+  source_type: string | null;
+  revision: string | null;
+  language: string | null;
+}
+
+export interface TaskSummaryPage {
+  tasks: TaskSummary[];
+  next_cursor: string | null;
+}

@@ -11,6 +11,7 @@ import ReviewPanel from "./components/ReviewPanel.vue";
 import AccountGate from "./components/AccountGate.vue";
 import MemoryPanel from "./components/MemoryPanel.vue";
 import ChatPanel from "./components/ChatPanel.vue";
+import HistoryPanel from "./components/HistoryPanel.vue";
 import { captureClientError, setDiagnosticSession } from "./diagnostics";
 
 const user = ref<User | null>(null);
@@ -18,6 +19,7 @@ const checkingSession = ref(true);
 const sessionError = ref("");
 const showMemory = ref(false);
 const showChat = ref(false);
+const showHistory = ref(false);
 const signingOut = ref(false);
 const clarificationAnswer = ref("");
 const toolOutcomeEvidence = ref("");
@@ -238,6 +240,10 @@ async function refresh(id = task.value?.state.task_id ?? new URL(window.location
     }
   } finally { if (version === generation) refreshing.value = false; }
 }
+async function openHistoryTask(id: string) {
+  showHistory.value = false;
+  await refresh(id);
+}
 async function startTask() {
   if (!preparedTask.value || busy.value) return;
   const version = generation;
@@ -388,7 +394,8 @@ function clearPrivateState() {
   task.value = null; preparedTask.value = null; draft.value = emptyDraft(); pending.value = null;
   budgetTokens.value = null; budgetReason.value = ""; pendingBudgetGrant.value = null;
   busy.value = false; refreshing.value = false; reviewUnknown.value = false;
-  showMemory.value = false; showChat.value = false; clarificationAnswer.value = ""; toolOutcomeEvidence.value = "";
+  showMemory.value = false; showChat.value = false; showHistory.value = false;
+  clarificationAnswer.value = ""; toolOutcomeEvidence.value = "";
   authorizationReason.value = "";
   page.value = "new"; error.value = ""; announcement.value = "";
   user.value = null; setApiSession(null); setDiagnosticSession(null);
@@ -443,6 +450,7 @@ onUnmounted(() => { generation++; clearTimeout(poll); closeTaskStream(); window.
         <span class="preview-indicator">{{ user.username }}</span>
         <button class="button subtle" type="button" :aria-expanded="showMemory" @click="showMemory = !showMemory">我的记忆</button>
         <button class="button subtle" type="button" :aria-expanded="showChat" @click="showChat = !showChat">对话</button>
+        <button class="button subtle" type="button" :aria-expanded="showHistory" @click="showHistory = !showHistory">历史</button>
         <button class="button subtle" type="button" :disabled="busy" @click="newTask"><AppIcon name="plus" />新建任务</button>
         <button class="text-button" type="button" :disabled="signingOut" @click="signOut">{{ signingOut ? '退出中…' : '退出' }}</button>
       </div>
@@ -457,6 +465,7 @@ onUnmounted(() => { generation++; clearTimeout(poll); closeTaskStream(); window.
     <main v-else class="main-content">
       <MemoryPanel v-if="showMemory" :key="user.id" />
       <ChatPanel v-if="showChat" :key="user.id" />
+      <HistoryPanel v-if="showHistory" :key="user.id" @open="openHistoryTask" />
       <div class="page-heading">
         <div><span class="eyebrow">CODE REPAIR AGENT</span><h1>{{ title }}</h1><p>{{ subtitle }}</p></div>
         <div class="step-indicator" aria-label="当前步骤">

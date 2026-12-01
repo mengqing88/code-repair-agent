@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
@@ -515,6 +516,69 @@ class TaskStore(ProgressStore):
             "SELECT t.payload FROM tasks t JOIN task_owners o ON o.task_id=t.id WHERE o.user_id=?",
             (user_id,)).fetchall()
         return usage([json.loads(row[0]) for row in rows])
+
+    @staticmethod
+    def _cursor_encode(created_at: str, task_id: str) -> str:
+        payload = json.dumps({"c": created_at, "i": task_id}, separators=(",", ":"))
+        return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
+
+    @staticmethod
+    def _cursor_decode(cursor: str) -> tuple[str, str]:
+        try:
+            data = json.loads(base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8"))
+            created_at, task_id = data["c"], data["i"]
+            if not isinstance(created_at, str) or not isinstance(task_id, str):
+                raise ValueError("cursor 字段类型无效")
+            return created_at, task_id
+        except Exception as error:
+            raise HTTPException(422, "任务列表游标无效") from error
+
+    def list_task_summaries(self, user_id, *, status=None, repository=None, cursor=None, limit=50):
+        """按账号分页返回任务摘要：仅含 ID、状态、时间与安全来源字段。
+
+        查询在 SQL 内用 json_extract 只取摘要所需字段，不读取完整 payload，
+        因此不返回代码、日志、补丁、宿主路径或私有数据。排序为
+        created_at DESC, id DESC，游标用 (created_at, id) 保证翻页无重复遗漏。
+        """
+        try:
+            limit = max(1, min(100, int(limit)))
+        except (TypeError, ValueError):
+            limit = 50
+        created = "json_extract(t.payload,'$.created_at')"
+        sql = [f"""SELECT t.id AS task_id,
+                          json_extract(t.payload,'$.state.status') AS status,
+                          json_extract(t.payload,'$.execution') AS execution,
+                          {created} AS created_at,
+                          json_extract(t.payload,'$.updated_at') AS updated_at,
+                          json_extract(t.payload,'$.state.source.type') AS source_type,
+                          json_extract(t.payload,'$.state.source.revision') AS revision,
+                          json_extract(t.payload,'$.state.source.language') AS language
+                   FROM tasks t JOIN task_owners o ON o.task_id = t.id
+                   WHERE o.user_id = ?"""]
+        params: list = [user_id]
+        if status:
+            sql.append(" AND json_extract(t.payload,'$.state.status') = ?")
+            params.append(status)
+        if repository:
+            sql.append(" AND (json_extract(t.payload,'$.state.source.revision') = ?"
+                       " OR json_extract(t.payload,'$.state.source.type') = ?)")
+            params.extend([repository, repository])
+        if cursor:
+            cursor_created, cursor_id = self._cursor_decode(cursor)
+            sql.append(f" AND ({created} < ? OR ({created} = ? AND t.id < ?))")
+            params.extend([cursor_created, cursor_created, cursor_id])
+        sql.append(f" ORDER BY {created} DESC, t.id DESC LIMIT ?")
+        params.append(limit + 1)
+        with self.connect() as db:
+            rows = db.execute("".join(sql), params).fetchall()
+        columns = ("task_id", "status", "execution", "created_at", "updated_at",
+                   "source_type", "revision", "language")
+        tasks = [dict(zip(columns, row)) for row in rows[:limit]]
+        next_cursor = None
+        if len(rows) > limit:
+            last = rows[limit - 1]
+            next_cursor = self._cursor_encode(last[3], last[0])
+        return {"tasks": tasks, "next_cursor": next_cursor}
 
     def create_once(self, task, key, parameters, user_id=None):
         from code_repair.account_quota import configured_quota, decide
@@ -2236,6 +2300,14 @@ def create_app(data_root: Path | None = None):
     def create(request: TaskInput, http_request: Request):
         return runner.create(request, http_request.headers.get("Idempotency-Key"),
                              http_request.state.user["id"], request_address(http_request))
+
+    @app.get("/api/tasks")
+    def list_tasks(request: Request, status: str | None = None, repository: str | None = None,
+                   cursor: str | None = None, limit: int = Query(50, ge=1, le=100)):
+        # 账号来自服务端会话，不信任客户端传入的账号或游标；摘要不含源码与路径。
+        return runner.store.list_task_summaries(
+            request.state.user["id"], status=status, repository=repository,
+            cursor=cursor, limit=limit)
 
     @app.get("/api/requests/{key}")
     def request_status(key: str, request: Request):

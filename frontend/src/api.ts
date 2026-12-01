@@ -1,4 +1,4 @@
-import type { RepairPlan, RepairTask, ReviewRecord, TaskDraft, StructuredError, PlanPreview } from "./types";
+import type { RepairPlan, RepairTask, ReviewRecord, TaskDraft, StructuredError, PlanPreview, TaskSummaryPage } from "./types";
 import { captureClientError } from "./diagnostics";
 export interface User { id: string; username: string }
 export interface Session { user: User; csrf_token: string }
@@ -118,6 +118,23 @@ export const createTask = (draft: TaskDraft, key: string) => request<RepairTask>
 export const getRequest = (key: string) => request<RepairTask>(`/api/requests/${encodeURIComponent(key)}`);
 
 export const getTask = (id: string) => request<RepairTask>(`/api/tasks/${encodeURIComponent(id)}`);
+
+const validSummary = (value: any) => /^[a-f0-9]{32}$/.test(value?.task_id || "")
+  && typeof value?.status === "string" && ["queued", "running", "idle"].includes(value?.execution || "")
+  && typeof value?.created_at === "string" && typeof value?.updated_at === "string";
+const validTaskSummaryPage = (value: any) => Array.isArray(value?.tasks)
+  && value.tasks.every(validSummary)
+  && (value.next_cursor === null || typeof value.next_cursor === "string");
+/** 历史任务摘要分页：账号由服务端会话限定，摘要不含源码、日志、补丁或宿主路径。 */
+export const listTasks = (params: { status?: string; repository?: string; cursor?: string; limit?: number } = {}) => {
+  const query = new URLSearchParams();
+  if (params.status) query.set("status", params.status);
+  if (params.repository) query.set("repository", params.repository);
+  if (params.cursor) query.set("cursor", params.cursor);
+  if (params.limit) query.set("limit", String(params.limit));
+  const suffix = query.toString() ? `?${query}` : "";
+  return request<TaskSummaryPage>(`/api/tasks${suffix}`, undefined, undefined, validTaskSummaryPage);
+};
 export const taskStreamUrl = (id: string, cursor = 0) =>
   `/api/tasks/${encodeURIComponent(id)}/stream?cursor=${encodeURIComponent(cursor)}&account_id=${encodeURIComponent(accountId)}`;
 export const reviewTask = (id: string, decision: ReviewRecord["decision"], reason: string, patchHash: string) =>
