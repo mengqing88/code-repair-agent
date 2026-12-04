@@ -101,6 +101,10 @@ def make_parser() -> argparse.ArgumentParser:
         "--execution-mode", choices=("docker", "host"), default=None,
         help="代码执行方式（默认 Docker；host 仅适用于可信本地代码）",
     )
+    parser.add_argument(
+        "--runtime-seconds", type=float, default=DEFAULT_MAX_RUNTIME_SECONDS,
+        help="任务总时间预算（1–3600 秒，默认 1200；不改阶段策略的默认比例）",
+    )
     parser.add_argument("--knowledge-base", type=Path, default=default_knowledge_path(), help="修复经验 SQLite 知识库路径")
     parser.add_argument(
         "--convention-file", type=Path, default=None,
@@ -310,7 +314,8 @@ def _run_repair_workflow(
 
 
 def _run_locked_workflow(args, source, error_report, project_root):
-    with execution_scope(DEFAULT_MAX_RUNTIME_SECONDS, max_tokens=DEFAULT_MAX_MODEL_TOKENS,
+    runtime_seconds = float(getattr(args, "runtime_seconds", DEFAULT_MAX_RUNTIME_SECONDS))
+    with execution_scope(runtime_seconds, max_tokens=DEFAULT_MAX_MODEL_TOKENS,
                          max_cost=DEFAULT_MAX_COST_YUAN) as context:
         with diagnostic_scope(path=project_root / "work" / "errors.jsonl", operation="cli.workflow"):
             try:
@@ -328,6 +333,7 @@ def _run_locked_workflow(args, source, error_report, project_root):
 
 def _run_repair_workflow_scoped(args, source, error_report, project_root):
     """把 CLI 输入交给 LangGraph，并返回状态、隔离工作区和基线 checkpoint。"""
+    runtime_seconds = float(getattr(args, "runtime_seconds", DEFAULT_MAX_RUNTIME_SECONDS))
     # task_id：同一标识关联 LangGraph 状态与这次任务的修改工作区。
     task_id = uuid4().hex
     context = current()
@@ -399,6 +405,7 @@ def _run_repair_workflow_scoped(args, source, error_report, project_root):
         task_id=task_id,
         source=source,
         error_report=error_report,
+        remaining_seconds=runtime_seconds,
         code_text=args.code_text,
     )
     initial_state["remaining_budget"]["seconds"] = context.remaining()
@@ -430,7 +437,7 @@ def _run_repair_workflow_scoped(args, source, error_report, project_root):
     if convention_snapshot:
         task["config"]["project_conventions"] = convention_snapshot
     # CLI 的总时间沿用原有默认值，只在清单里冻结阶段级上限，便于复跑时对照。
-    task["config"]["runtime_seconds"] = DEFAULT_MAX_RUNTIME_SECONDS
+    task["config"]["runtime_seconds"] = runtime_seconds
     if postgres_knowledge_base is not None:
         from psycopg.conninfo import conninfo_to_dict
         from code_repair.resilience import digest
@@ -561,6 +568,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     # argv 为 None 时读取真实命令行（去掉脚本名）；传入列表时解析该列表，方便测试。
     # 互斥规则、必填规则或参数格式出错时，parse_args() 会显示提示并以退出码 2 退出。
     args = parser.parse_args(argv)
+    if not 1 <= args.runtime_seconds <= 3600:
+        parser.error("--runtime-seconds 必须是 1–3600 秒")
     try:
         # result：build_result(args) 调用输入校验并返回汇总字典，其中保留尚未生成产物的占位说明。
         result = build_result(args)

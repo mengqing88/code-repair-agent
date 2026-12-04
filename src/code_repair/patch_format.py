@@ -1,8 +1,45 @@
 """Canonicalize explicit unified-diff counts without inferring any source edits."""
+from difflib import unified_diff
 import re
 
 
 _HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@([^\r\n]*)(\r?\n)?$")
+
+
+def replacement_diff(path: str, source: str, old: str, new: str) -> str:
+    """Compile one exact whole-line replacement against unmodified source."""
+    if any(char in path for char in '\t\r\n\0"') or any(char in old + new for char in '\r\0'):
+        raise ValueError("请提供普通仓库相对路径与 LF 分隔的完整代码行")
+    before = source.split("\n")
+    old_lines = old.split("\n")
+    new_lines = new.split("\n")
+    last_start = len(before) - len(old_lines) - int(source.endswith("\n"))
+    matches = [i for i in range(last_start + 1) if before[i:i + len(old_lines)] == old_lines]
+    if len(matches) != 1:
+        raise ValueError(f"{path} 的原始代码须在基线恰好匹配一次，请核对缩进或加入相邻源码行")
+    start = matches[0]
+    updated = "\n".join([*before[:start], *new_lines, *before[start + len(old_lines):]])
+    if updated == source:
+        raise ValueError("替换没有改变源码")
+    diff = unified_diff(source.splitlines(keepends=True), updated.splitlines(keepends=True),
+                        fromfile=f"a/{path}", tofile=f"b/{path}", fromfiledate=" ", tofiledate=" ")
+    return "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in diff)
+
+
+def only_identical_hunks(patch: str) -> bool:
+    """Recognize textual hunks whose removed and added lines are identical."""
+    if re.search(r"(?m)^(?:old mode |new mode |rename |copy |new file mode |deleted file mode |GIT binary patch|\\ No newline)", patch):
+        return False
+    sections = re.split(r"(?m)^(?=diff --git |--- [^\n]*\n\+\+\+ )", patch)
+    hunks = []
+    for section in sections:
+        for hunk in re.split(r"(?m)^@@ [^\n]*\n", section)[1:]:
+            lines = hunk.splitlines()
+            if any(not line.startswith((" ", "-", "+")) for line in lines):
+                return False
+            hunks.append(([line[1:] for line in lines if line.startswith((" ", "-"))],
+                          [line[1:] for line in lines if line.startswith((" ", "+"))]))
+    return bool(hunks) and all(removed == added for removed, added in hunks)
 
 
 def recount_hunks(patch):

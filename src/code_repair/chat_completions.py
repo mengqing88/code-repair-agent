@@ -33,7 +33,7 @@ def _text(content):
                 category="protocol")
 
 
-def chat_request(request, mode="json_object"):
+def chat_request(request, mode="json_object", reasoning_effort=None):
     """Preserve system rules and call IDs; never turn tool evidence into user instructions."""
     messages = []
     if request.get("instructions"):
@@ -91,6 +91,10 @@ def chat_request(request, mode="json_object"):
                 + ("需要工具时先返回获准工具调用。\n" if request.get("tools") else
                    "本次未提供工具，只返回最终 JSON，不要生成工具调用对象。\n")
                 + json.dumps(text_format["schema"], ensure_ascii=False))})
+    if reasoning_effort:
+        # Local reasoning models such as Qwen3 otherwise spend the whole output
+        # budget on hidden thinking and can return an empty assistant message.
+        wire["reasoning_effort"] = str(reasoning_effort)
     return wire
 
 

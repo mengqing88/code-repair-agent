@@ -1640,6 +1640,60 @@ class RepairToolbox:
             raise RepairToolError("状态中没有可应用的补丁")
         self.apply_patch(patch_diff, remaining_seconds=float(state["remaining_budget"]["seconds"]))
 
+    def build_replacement(self, edit: Mapping[str, str]) -> str:
+        """Produce a candidate diff from an exact match in the task workspace."""
+        from code_repair.patch_format import replacement_diff
+
+        relative = edit["path"]
+        try:
+            path = _workspace_path(self.workspace_root, relative)
+            canonical = _relative_path(self.workspace_root, path)
+            if relative != canonical or not path.is_file() or _is_protected_test_path(relative):
+                raise ValueError("精确替换必须指向允许修改的普通源码文件")
+            with path.open("rb") as stream:
+                raw = stream.read(1_000_001)
+            if len(raw) > 1_000_000 or b"\0" in raw:
+                raise ValueError("精确替换仅支持不超过 1 MB 的 UTF-8 文本文件")
+            source = raw.decode("utf-8").replace("\r\n", "\n")
+            patch = replacement_diff(relative, source, edit["old"], edit["new"])
+            _check_patch_scope(patch, self.workspace_root, self.allowed_paths,
+                               self.test_targets, tuple(self.protected_test_hashes))
+            return patch
+        except (OSError, RepairToolError) as error:
+            raise ValueError(f"无法按基线生成精确替换：{error}") from None
+
+    def _small_python_source_evidence(self) -> list[dict[str, object]]:
+        if self.language != "python":
+            return []
+        paths = [path for path in self._source_paths() if not _is_protected_test_path(path)]
+        if not 1 <= len(paths) <= 6:
+            return []
+        evidence, remaining = [], 8_000
+        for path in paths:
+            try:
+                item = self.read_code(path, max_bytes=remaining)
+            except RepairToolError:
+                return []
+            remaining -= max(1, len(item["content"].encode("utf-8")))
+            if remaining <= 0:
+                return []
+            evidence.append({"path": item["path"], "start_line": 1, "end_line": item["end_line"],
+                             "quote": item["content"], "reason": "小型仓库的基线源码"})
+        return evidence
+
+    def _source_paths(self) -> tuple[str, ...]:
+        """给缺陷测试生成器提供有界的相对源码路径，避免模型猜测包结构。"""
+        root = Path(self.workspace_root).resolve()
+        paths = []
+        for path in root.rglob("*.py"):
+            relative = path.relative_to(root)
+            if any(part in {"work", "__pycache__"} or part.startswith(".") for part in relative.parts):
+                continue
+            paths.append(relative.as_posix())
+            if len(paths) >= 80:
+                break
+        return tuple(sorted(paths))
+
     def _validation_directory(self) -> Path:
         """把固定用例和运行日志保存在补丁工作区之外，重试恢复不会删除它们。"""
         if self.validation_report_path is not None:
@@ -1710,7 +1764,8 @@ class RepairToolbox:
         from code_repair.language_support import normalize_language
         language = normalize_language(self.language)
         if language in {"python", "auto"}:
-            generated = generate_regression_test(state["original_report"], record, state["code_text"])
+            generated = generate_regression_test(state["original_report"], record, state["code_text"],
+                                                 source_paths=self._source_paths())
         else:
             from code_repair.native_regression import generate_native_regression
             generated = generate_native_regression(language, state["original_report"], record, state["code_text"])
@@ -1900,21 +1955,39 @@ class RepairToolbox:
                 return self.call_model_tool(name, arguments, remaining_seconds=remaining)
 
             try:
+                from code_repair.llm_client import DEFAULT_MAX_OUTPUT_TOKENS, structured_output_mode
+                from code_repair.resilience import current, stage_scope
+                from code_repair.runtime_config import load_settings
+                from code_repair.stage_budget import STAGE_REVIEW
+
                 definitions = self.model_tool_definitions()
                 if self.mcp_client.operation_store and self.mcp_client.operation_store.outbox_for_task(self.mcp_client.task_id, self.mcp_client.principal):
                     used_mcp_tool = True
                 receipts = self.mcp_client.dispatch_outbox(self.validate_model_tool)
                 if receipts:
                     used_mcp_tool = True
-                return llm_propose_patch(
-                    {**state, "external_tool_receipts": receipts},
-                    tool_definitions=definitions,
-                    tool_executor=execute_tool,
-                    additional_tool_names=tuple(self.mcp_client.tool_names),
-                    tool_validator=self.validate_model_tool,
-                    conflict_group=self.mcp_client.conflict_group,
-                    external_write=self.mcp_client.is_external_write,
-                )
+                small_sources = self._small_python_source_evidence() if not state["code_evidence"] else []
+                evidence = state["code_evidence"] or small_sources
+                direct = bool(small_sources and not self.mcp_client.tool_names
+                              and structured_output_mode(load_settings()) == "final_only")
+                if direct:
+                    trace("patch.proposal", "direct", decision="bounded_repository_evidence",
+                          details={"source_files": len(small_sources)})
+                context = current()
+                review = context.stage_policy.stage(STAGE_REVIEW) if context and context.stage_policy else None
+                reserve = review.reserved_seconds if review else 0.0
+                with stage_scope("patch_proposal", state["remaining_budget"]["seconds"],
+                                 DEFAULT_MAX_OUTPUT_TOKENS, 10, reserved_seconds=reserve):
+                    return llm_propose_patch(
+                        {**state, "external_tool_receipts": receipts, "code_evidence": evidence},
+                        tool_definitions=definitions,
+                        tool_executor=None if direct else execute_tool,
+                        additional_tool_names=tuple(self.mcp_client.tool_names),
+                        tool_validator=self.validate_model_tool,
+                        conflict_group=self.mcp_client.conflict_group,
+                        external_write=self.mcp_client.is_external_write,
+                        build_replacement=self.build_replacement,
+                    )
             finally:
                 try:
                     if used_mcp_tool and self.checkpoint_revision is not None:

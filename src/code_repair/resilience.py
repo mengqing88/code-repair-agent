@@ -227,7 +227,8 @@ def stage_remaining_seconds():
     context = current()
     if context is not None:
         # 阶段时间不能让任务总预算透支，也不能吃掉后序阶段的保留窗口。
-        remaining = min(remaining, max(0.0, context.remaining() - context.reserved_seconds))
+        reserve = max(window.reserved_seconds, context.reserved_seconds)
+        remaining = min(remaining, max(0.0, context.remaining() - reserve))
     return remaining
 
 
@@ -306,12 +307,13 @@ def bounded_timeout(limit):
     ctx = current()
     if ctx:
         ctx.check()
-        stage = stage_remaining_seconds()
-        if stage is not None and stage <= 0:
-            raise budget_fault("当前阶段时间预算已耗尽，未继续发送模型请求", code="deadline_exceeded")
-        remaining = ctx.remaining() if stage is None else min(ctx.remaining(), stage)
-        return max(0.001, min(limit, remaining))
-    return limit
+    stage = stage_remaining_seconds()
+    if stage is not None and stage <= 0:
+        raise budget_fault("当前阶段时间预算已耗尽，未继续发送模型请求", code="deadline_exceeded")
+    remaining = min(limit, ctx.remaining()) if ctx else limit
+    if stage is not None:
+        remaining = min(remaining, stage)
+    return max(0.001, remaining)
 
 
 def stage_before_request(reserved_seconds=None):
@@ -535,10 +537,13 @@ def call_with_retry(operation, call, *, classify, replay_safe, parameters=None, 
     call_id = uuid4().hex
     local_deadline = time.monotonic() + total_timeout
     for attempt in range(max_retries + 1):
+        attempt_left = stage_remaining_seconds()
         if ctx:
             ctx.check()
         elif time.monotonic() >= local_deadline:
             raise Fault("deadline_exceeded", "外部调用时间预算已耗尽", category="budget")
+        if attempt_left is not None and attempt_left <= 0:
+            raise budget_fault("当前阶段时间预算已耗尽，未发送请求", code="deadline_exceeded")
         try:
             breaker.permit(key)
         except Exception as fault:
@@ -577,6 +582,9 @@ def call_with_retry(operation, call, *, classify, replay_safe, parameters=None, 
                 raise Fault("retry_state_failed", "请求失败且重试状态记录失败，已停止重试", category="storage",
                             causes=[error_info(fault), error_info(bookkeeping_error, operation="circuit.write")]) from bookkeeping_error
             left = min(ctx.remaining() if ctx else float("inf"), local_deadline - time.monotonic())
+            stage_left = stage_remaining_seconds()
+            if stage_left is not None:
+                left = min(left, stage_left)
             delay = max(jitter(0, min(8.0, 0.5 * 2**attempt)), fault.retry_after or 0.0)
             retry = fault.category == "transient" and fault.retryable and replay_safe and attempt < max_retries and left > delay + 0.05
             trace(operation, "retry" if retry else "failed", call_id=call_id, attempt=attempt,

@@ -25,7 +25,7 @@ from code_repair.chat_completions import api_style, schema_mode, chat_request, r
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 from code_repair.resilience import (Fault, bounded_timeout, call_with_retry, charge_usage, current,
                         retry_after_seconds, schema_context, output_token_limit, error_info, traced_call, trace,
-                        stage_before_request, stage_output_token_limit)
+                        current_stage, stage_before_request, stage_output_token_limit)
 
 
 DEFAULT_MAX_OUTPUT_TOKENS = 40_960
@@ -44,6 +44,14 @@ def _chat_request_timeout(settings):
         raise Fault("model_configuration_invalid", "CHAT_REQUEST_TIMEOUT_SECONDS 必须为 1–600 的有限秒数",
                     category="configuration") from None
     return seconds
+
+
+def chat_request_timeout():
+    return _chat_request_timeout(load_settings())
+
+
+def structured_output_mode(settings):
+    return (setting("CHAT_STRUCTURED_OUTPUT", settings) or "true").strip().lower()
 
 
 def _trace_required():
@@ -138,7 +146,9 @@ def _is_context_rejection(error):
 
 
 def _wire_request(request, settings):
-    return chat_request(request, schema_mode(settings)) if api_style(settings) == "chat_completions" else request
+    if api_style(settings) != "chat_completions":
+        return request
+    return chat_request(request, schema_mode(settings), setting("CHAT_REASONING_EFFORT", settings))
 
 
 def _send_context_request(client, request, settings, recovery, *, timeout=60.0):
@@ -163,7 +173,7 @@ def _send_context_request(client, request, settings, recovery, *, timeout=60.0):
             raise Fault("deadline_exceeded", "本次模型请求时间预算已耗尽，未继续发送", category="budget")
         remaining = bounded_timeout(min(request_remaining, timeout))
         try:
-            options = {"timeout": remaining} if recovery["forced"] else {}
+            options = {"timeout": remaining} if recovery["forced"] or current_stage() else {}
             if api_style(settings) == "chat_completions":
                 return responses_view(client.chat.completions.create(**wire, **options))
             return client.responses.create(**wire, **options)
@@ -323,8 +333,8 @@ def _response_usage(response, settings):
 def _response_request(model, model_input, settings, *, tools=None):
     options = memory_instructions()
     schema = schema_context()
-    structured = (setting("CHAT_STRUCTURED_OUTPUT", settings) or "true").lower()
-    if schema and structured != "false":
+    structured = structured_output_mode(settings)
+    if schema and structured != "false" and (structured != "final_only" or tools is None):
         options["text"] = {"format": {"type": "json_schema", "name": schema["name"],
             "schema": schema["schema"], "strict": True}}
     request = dict(model=model, **model_options(options, settings=settings), store=False,

@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 
@@ -18,7 +18,7 @@ STAGE_REVIEW = "review"
 STAGE_ORDER = (STAGE_REPRODUCTION, STAGE_SOURCE_SUMMARY, STAGE_TARGETED_TEST, STAGE_REVIEW)
 
 # 阶段策略版本；改动默认值或结构时递增，冻结清单据此判断历史任务是否可比较。
-STAGE_POLICY_VERSION = 1
+STAGE_POLICY_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -82,10 +82,10 @@ class StageBudgetPolicy:
 # 观察来源：2026-11-14 验收运行中 baseline_reproduction 阶段耗时 53.6 秒、结构化输出最大 7504 Token；
 # validate_patch 阶段（含定向测试与审查）耗时 136.5 秒、结构化输出最大 8776 Token。
 _DEFAULT_FRACTIONS = {
-    STAGE_REPRODUCTION: (0.20, 60.0, 8192, 1, 0.0),
-    STAGE_SOURCE_SUMMARY: (0.075, 30.0, 512, 0, 0.0),
-    STAGE_TARGETED_TEST: (0.20, 60.0, 4096, 3, None),
-    STAGE_REVIEW: (0.20, 60.0, 16384, 3, None),
+    STAGE_REPRODUCTION: (0.20, 60.0, 8192, 1, None),
+    STAGE_SOURCE_SUMMARY: (0.075, 30.0, 512, 0, None),
+    STAGE_TARGETED_TEST: (0.20, 60.0, 4096, 3, 0.0),
+    STAGE_REVIEW: (0.20, 60.0, 16384, 3, 0.0),
 }
 
 
@@ -112,10 +112,20 @@ def build_policy(total_seconds: float, overrides: dict | None = None) -> StageBu
     unknown = sorted(set(overrides) - set(STAGE_ORDER))
     if unknown:
         raise ValueError(f"未知阶段：{'、'.join(unknown)}")
+    # 短任务无法同时满足四个阶段的下限时，按比例缩放默认窗口，
+    # 而不是让所有窗口都顶到总预算后由保留窗口检查直接失败。
+    defaults = {
+        name: min(max(_DEFAULT_FRACTIONS[name][1], total * _DEFAULT_FRACTIONS[name][0]), total)
+        for name in STAGE_ORDER
+    }
+    default_sum = sum(defaults.values())
+    if default_sum > total:
+        scale = total / default_sum
+        defaults = {name: seconds * scale for name, seconds in defaults.items()}
     stages: dict[str, StageBudget] = {}
     for name in STAGE_ORDER:
         fraction, floor_seconds, output_tokens, corrections, reserved = _DEFAULT_FRACTIONS[name]
-        seconds = min(max(floor_seconds, total * fraction), total)
+        seconds = defaults[name]
         override = overrides.get(name) or {}
         if not isinstance(override, dict):
             raise ValueError(f"阶段 {name} 的覆盖必须是字典")
@@ -136,7 +146,11 @@ def build_policy(total_seconds: float, overrides: dict | None = None) -> StageBu
                                    reserved_seconds=0.0 if reserved is None else seconds)
     reserved_total = sum(budget.reserved_seconds for budget in stages.values())
     if reserved_total > total:
-        raise ValueError("保留窗口之和不能超过总时间预算")
+        # 显式放大某阶段窗口时，保留窗口按比例收缩到总预算以内；
+        # 阶段 max_seconds 保持不变，仍由执行时的总时间闸门约束。
+        factor = total / reserved_total
+        stages = {name: replace(budget, reserved_seconds=budget.reserved_seconds * factor)
+                  for name, budget in stages.items()}
     return StageBudgetPolicy(total_seconds=total, stages=stages)
 
 

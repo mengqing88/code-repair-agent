@@ -19,7 +19,8 @@ class Contract(BaseModel):
 class ClarifiableContract(Contract):
     clarification_required: bool
     clarification_reasons: list[str]
-    question: str
+    # 本地小模型经常省略 question；空字符串与“无需澄清”语义一致。
+    question: str = ""
 
     @model_validator(mode="after")
     def validate_clarification(self):
@@ -98,7 +99,13 @@ def normalize_single_test_function(text):
     except (SyntaxError, ValueError) as error:
         # 语法错误仍由后续 compile 给出原有诊断，不在这里吞掉。
         raise SyntaxError(str(error)) from None
-    wrapper = (len(tree.body) == 1 and isinstance(tree.body[0], ast.FunctionDef))
+    leading_imports = []
+    index = 0
+    while index < len(tree.body) and isinstance(tree.body[index], (ast.Import, ast.ImportFrom)):
+        leading_imports.append(tree.body[index])
+        index += 1
+    remaining = tree.body[index:]
+    wrapper = len(remaining) == 1 and isinstance(remaining[0], ast.FunctionDef)
     nested_tests = [node for node in tree.body
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                     and node.name.startswith("test")]
@@ -106,7 +113,7 @@ def normalize_single_test_function(text):
         if nested_tests:
             raise AmbiguousTestWrapper("只提供测试函数体，不要返回带额外顶层语句的完整测试定义")
         return source, False
-    function = tree.body[0]
+    function = remaining[0]
     if not function.name.startswith("test"):
         raise AmbiguousTestWrapper("顶层函数不是测试函数")
     if function.decorator_list:
@@ -123,9 +130,12 @@ def normalize_single_test_function(text):
     if any(isinstance(node, ast.AsyncFunctionDef) for node in ast.walk(function)):
         raise AmbiguousTestWrapper("含异步定义的测试函数不能归一")
     lines = source.splitlines()
+    imports = ["\n".join(lines[node.lineno - 1:getattr(node, "end_lineno", node.lineno)])
+               for node in leading_imports]
     first = function.body[0].lineno
     last = getattr(function.body[-1], "end_lineno", None) or function.body[-1].lineno
-    body = textwrap.dedent("\n".join(lines[first - 1:last])).strip()
+    function_body = textwrap.dedent("\n".join(lines[first - 1:last])).strip()
+    body = "\n".join([*imports, function_body]).strip()
     if not body:
         raise AmbiguousTestWrapper("无法从测试函数提取函数体")
     return body, True
@@ -140,22 +150,34 @@ class CaseAssessment(Contract):
     unknowns: list[str]
 
 
+class SourceReplacement(Contract):
+    path: str = Field(min_length=1, max_length=4096)
+    old: str = Field(min_length=1, max_length=16_000)
+    new: str = Field(min_length=1, max_length=16_000)
+
+    @model_validator(mode="after")
+    def validate_change(self):
+        if not self.old.strip() or self.old == self.new:
+            raise ValueError("替换必须包含原始代码和实际变更")
+        return self
+
+
 class PatchProposal(ClarifiableContract):
     diagnosis: str
-    patch_diff: str
+    patch_diff: str = ""
     # 仅当服务端已定位到具体失败文件时允许；由程序在固定基线上重建完整候选。
     fragment_patch: str = ""
+    replacement: SourceReplacement | None = None
 
     @model_validator(mode="after")
     def validate_proposal(self):
-        if self.clarification_required == bool(
-                self.diagnosis.strip() or self.patch_diff.strip() or self.fragment_patch.strip()):
-            raise ValueError("需要澄清时诊断和补丁必须为空；否则两者都必须提供")
-        if not self.clarification_required and (not self.diagnosis.strip()
-                                                or not (self.patch_diff.strip() or self.fragment_patch.strip())):
-            raise ValueError("信息充分时诊断和补丁都必须非空")
-        if self.patch_diff.strip() and self.fragment_patch.strip():
-            raise ValueError("完整补丁与片段更正只能二选一")
+        representations = sum((bool(self.patch_diff.strip()), bool(self.fragment_patch.strip()),
+                               self.replacement is not None))
+        if self.clarification_required:
+            if self.diagnosis.strip() or representations:
+                raise ValueError("需要澄清时诊断和补丁必须为空")
+        elif not self.diagnosis.strip() or representations != 1:
+            raise ValueError("须提供诊断，并从完整补丁、片段更正和精确替换中选择一种")
         return self
 
 
