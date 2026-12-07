@@ -119,6 +119,9 @@ export const createTask = (draft: TaskDraft, key: string) => request<RepairTask>
 export const getRequest = (key: string) => request<RepairTask>(`/api/requests/${encodeURIComponent(key)}`);
 
 export const getTask = (id: string) => request<RepairTask>(`/api/tasks/${encodeURIComponent(id)}`);
+export const rerunTask = (id: string, key: string) =>
+  request<RepairTask>(`/api/tasks/${encodeURIComponent(id)}/rerun?current_environment=true`,
+    undefined, key, validTask, "POST", 180_000);
 
 const validSummary = (value: any) => /^[a-f0-9]{32}$/.test(value?.task_id || "")
   && typeof value?.status === "string" && ["queued", "running", "idle"].includes(value?.execution || "")

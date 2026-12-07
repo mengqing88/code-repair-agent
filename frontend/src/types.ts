@@ -141,7 +141,7 @@ export interface RepairTask {
   execution: "queued" | "running" | "idle";
   source_label: string;
   review: ReviewRecord | null;
-  config: { workspace: string; checkpoint: string | null; test_targets: string[] };
+  config: { workspace: string; checkpoint: string | null; test_targets: string[]; execution_manifest_hash?: string };
   state: {
     task_id: string;
     status: string;

@@ -126,7 +126,8 @@ def _allowed_request_origin(origin: str, authority: str, public_origins: set[str
 from code_repair.agent_cli import check_source
 from code_repair.knowledge_base import KnowledgeBase
 from code_repair.repair_state import DEFAULT_MAX_MODEL_TOKENS, create_initial_state
-from code_repair.repair_tools import RepairToolbox, create_checkpoint_workspace, restore_checkpoint_workspace
+from code_repair.repair_tools import (RepairToolbox, create_checkpoint_workspace, remove_checkpoint_workspace,
+                                      restore_checkpoint_workspace)
 from code_repair.repair_workflow import build_repair_workflow, next_node_after
 from code_repair.recovery_store import (DISPATCH_READY, ProgressStore, initial_progress, setup_recovery, ServiceLock,
                             source_fingerprint, file_manifest, boot_identity)
@@ -1345,7 +1346,7 @@ class RepairRunner:
         else:
             self.submitted.discard(task_id)
 
-    def rerun(self, task_id, principal, key=None):
+    def rerun(self, task_id, principal, key=None, *, current_environment=False, source_address="local"):
         """Create a new execution from the recorded baseline, never reuse review/authorization."""
         from code_repair.execution_manifest import write_once
         from code_repair.execution_replay import evidence
@@ -1355,18 +1356,30 @@ class RepairRunner:
             raise HTTPException(422, "幂等键需为 8–128 位字母、数字、连字符或下划线")
         with self.lock:
             original = self.store.get_owned(task_id, principal)
-            if original["execution"] != "idle":
-                raise HTTPException(409, "请等待原任务暂停或结束后再重新执行")
-            old_dir = self.store.root / "tasks" / task_id
-            manifest = verify_execution_manifest(original, old_dir, runtime=True)
-            params = {"rerun_of": task_id, "manifest_hash": original["config"]["execution_manifest_hash"]}
+            old_config = original["config"]
+            params = {"rerun_of": task_id, "manifest_hash": old_config.get("execution_manifest_hash")}
+            if current_environment:
+                params["environment"] = "current"
             existing = self.store.request_task(key, params, principal)
             if existing:
                 return existing
+            if original["execution"] != "idle":
+                raise HTTPException(409, "请等待原任务暂停或结束后再重新执行")
+            if current_environment:
+                if old_config.get("deployment_mode", "local") != self.deployment_mode:
+                    raise HTTPException(409, "服务部署模式已变化，请重新提交任务")
+                if (original.get("worker_stop_unconfirmed")
+                        or (original["state"].get("error_info") or {}).get("outcome_unknown")
+                        or self.operations.pending_for_task(task_id)):
+                    raise HTTPException(409, "请先核对原任务的执行结果，再重新运行")
+                self.validate_task_identity(original)
+                self.accounts.limit("task_create", source_address, account=principal)
+            old_dir = self.store.root / "tasks" / task_id
+            manifest = verify_execution_manifest(original, old_dir, runtime=not current_environment)
             if manifest["task"].get("input_was_redacted"):
                 raise HTTPException(409, "原始输入含已脱敏信息，不能声称可原样重新执行")
-            old_config = original["config"]
-            if not old_config.get("checkpoint"):
+            expected_baseline = original.get("progress", {}).get("baseline_manifest")
+            if not old_config.get("checkpoint") or expected_baseline is None:
                 raise HTTPException(409, "原任务未保存源码基线，无法重新执行")
             new_id = uuid4().hex
             directory = self.store.root / "tasks" / new_id
@@ -1374,33 +1387,58 @@ class RepairRunner:
             with configuration_scope(manifest):
                 checkpoint = create_checkpoint_workspace(Path(old_config["workspace"]), workspace,
                                                           revision=old_config["checkpoint"])
-            actual_baseline = file_manifest(workspace, source=True)
-            expected_baseline = original.get("progress", {}).get("baseline_manifest")
-            if expected_baseline is None or actual_baseline != expected_baseline:
-                raise HTTPException(409, "源码基线与原执行证据不一致")
-            for filename in ("execution-manifest.json", "knowledge.snapshot.sqlite3", "mcp-config.snapshot.json"):
-                with (directory / filename).open("xb") as target:
-                    target.write((old_dir / filename).read_bytes())
-            contract = old_dir / "mcp-tools.snapshot.json"
-            if contract.is_file():
-                with (directory / contract.name).open("xb") as target:
-                    target.write(contract.read_bytes())
-            state = deepcopy(manifest["task"]["initial_state"])
-            state["task_id"] = new_id
-            config = deepcopy(old_config)
-            config.update(source_root=str(workspace), workspace=str(workspace), checkpoint=checkpoint,
-                          effect_keys={name: uuid4().hex for name in ("apply_patch", "save_case", "reject_patch")},
-                          user_memory_snapshot=deepcopy(manifest["task"]["memory"]),
-                          mcp_config_path=str(directory / "mcp-config.snapshot.json"),
-                          rerun_of=task_id, rerun_source_evidence=evidence(original, old_dir))
-            progress = initial_progress()
-            progress.update(next_node="baseline_reproduction", baseline_manifest=actual_baseline,
-                            workspace_manifest=actual_baseline)
-            task = {"state": state, "config": config, "progress": progress, "execution": "queued", "review": None,
-                    "source_label": original["source_label"], "created_at": timestamp(), "updated_at": timestamp()}
-            write_once(directory / "run-origin.json", {**params, "task_id": new_id,
-                "semantics": "相同冻结配置再次调用模型与工具；输出及外部服务状态可能变化；外部写操作需重新授权"})
-            self.store.create_once(task, key, params, principal)
+            try:
+                actual_baseline = file_manifest(workspace, source=True)
+                if actual_baseline != expected_baseline:
+                    raise HTTPException(409, "源码基线与原执行证据不一致")
+                state = deepcopy(manifest["task"]["initial_state"])
+                state["task_id"] = new_id
+                config = deepcopy(old_config)
+                config.update(source_root=str(workspace), workspace=str(workspace), checkpoint=checkpoint,
+                              effect_keys={name: uuid4().hex for name in ("apply_patch", "save_case", "reject_patch")})
+                progress = initial_progress()
+                progress.update(next_node="baseline_reproduction", baseline_manifest=actual_baseline,
+                                workspace_manifest=actual_baseline)
+                task = {"state": state, "config": config, "progress": progress, "execution": "queued", "review": None,
+                        "source_label": original["source_label"], "created_at": timestamp(), "updated_at": timestamp()}
+                if current_environment:
+                    config.pop("rerun_of", None)
+                    config.pop("rerun_source_evidence", None)
+                    config.pop("confirmed_plan", None)
+                    config.update(principal=principal,
+                                  knowledge_path=str(self.accounts.knowledge_path(principal)),
+                                  user_memory_snapshot=self.personal_memory(principal).list())
+                    if state["source"]["type"] in ("code_file", "python_file"):
+                        state["source"]["path"] = str(workspace / Path(state["source"]["path"]).name)
+                    elif state["source"]["type"] == "directory":
+                        state["source"]["path"] = str(workspace)
+                    manifest, _ = freeze_execution_manifest(task, directory, manifest["task"]["input"],
+                                                            self.knowledge_for_user(principal))
+                    if manifest["program"]["container"]["status"] == "unresolved":
+                        raise HTTPException(409, "当前无法确认 Docker 镜像身份。请启动 Docker 并确认镜像可用，再重新运行。")
+                    semantics = "使用原始源码基线和当前配置重新执行，外部写操作需重新授权"
+                else:
+                    for filename in ("execution-manifest.json", "knowledge.snapshot.sqlite3", "mcp-config.snapshot.json",
+                                     "mcp-tools.snapshot.json"):
+                        source = old_dir / filename
+                        if filename != "mcp-tools.snapshot.json" or source.is_file():
+                            write_path = directory / filename
+                            with write_path.open("xb") as target:
+                                target.write(source.read_bytes())
+                    config.update(user_memory_snapshot=deepcopy(manifest["task"]["memory"]),
+                                  mcp_config_path=str(directory / "mcp-config.snapshot.json"),
+                                  rerun_of=task_id, rerun_source_evidence=evidence(original, old_dir))
+                    semantics = "相同冻结配置再次调用模型与工具；输出及外部服务状态可能变化；外部写操作需重新授权"
+                write_once(directory / "run-origin.json", {**params, "task_id": new_id, "semantics": semantics})
+                self.store.create_once(task, key, params, principal)
+            except Exception:
+                if directory.resolve() == directory and directory.parent == old_dir.parent:
+                    try:
+                        remove_checkpoint_workspace(workspace, checkpoint)
+                        shutil.rmtree(directory)
+                    except (OSError, Fault) as error:
+                        error_info(error, operation="task.rerun.cleanup")
+                raise
             with configuration_scope(manifest):
                 trace("task.rerun", "created", task_id=new_id, path=directory / "trace.jsonl", details=params)
         self.submit(new_id, False)
@@ -2472,8 +2510,9 @@ def create_app(data_root: Path | None = None):
         return replay(task, runner.store.root / "tasks" / task_id)
 
     @app.post("/api/tasks/{task_id}/rerun", status_code=202)
-    def task_rerun(task_id: str, request: Request):
-        return runner.rerun(task_id, request.state.user["id"], request.headers.get("Idempotency-Key"))
+    def task_rerun(task_id: str, request: Request, current_environment: bool = False):
+        return runner.rerun(task_id, request.state.user["id"], request.headers.get("Idempotency-Key"),
+                            current_environment=current_environment, source_address=request_address(request))
 
     @app.get("/api/tasks/{task_id}/stream")
     async def task_stream(task_id: str, request: Request, cursor: int = Query(0, ge=0), account_id: str = ""):

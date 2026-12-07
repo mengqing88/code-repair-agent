@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import type { BudgetKind, RepairTask, ReviewRecord, TaskDraft, TaskTracePage } from "./types";
 import { statusLabels } from "./types";
-import { ApiError, createTask, getRequest, getTask, reviewTask, clarifyTask, extendTaskBudget, authorizeTool, resolveToolOutcome as resolveToolOutcomeApi, taskFingerprint, getSession, logout, setApiSession, type BudgetExtensionRequest, type Session, type User } from "./api";
+import { ApiError, createTask, getRequest, getTask, rerunTask, reviewTask, clarifyTask, extendTaskBudget, authorizeTool, resolveToolOutcome as resolveToolOutcomeApi, taskFingerprint, getSession, logout, setApiSession, type BudgetExtensionRequest, type Session, type User } from "./api";
 import { subscribeTask, type StreamState } from "./task-stream";
 import { buildTimeline, outcomeLabel } from "./task-timeline";
 import { MAX_TOKEN_BUDGET_GRANT, tokenBudgetExtensionBlocker, validTokenBudgetGrant } from "./task-budget";
@@ -36,6 +36,7 @@ const preparedTask = ref<TaskDraft | null>(null);
 const announcement = ref("");
 const error = ref("");
 const busy = ref(false);
+const rerunning = ref(false);
 const refreshing = ref(false);
 let generation = 0;
 let poll: ReturnType<typeof setTimeout> | undefined;
@@ -157,6 +158,9 @@ function emptyDraft(): TaskDraft {
 }
 const draft = ref<TaskDraft>(emptyDraft());
 const running = computed(() => task.value !== null && task.value.execution !== "idle");
+const canRerun = computed(() => task.value?.execution === "idle" && !!task.value.config.checkpoint
+  && !!task.value.config.execution_manifest_hash && !task.value.worker_stop_unconfirmed
+  && !task.value.state.error_info?.outcome_unknown && !task.value.pending_external_operations?.length);
 const timeline = computed(() => buildTimeline(task.value, traceEvents.value));
 const budgetLabels: Record<BudgetKind, string> = {
   runtime: "时间预算耗尽",
@@ -291,9 +295,35 @@ async function recoverSubmission() {
   } catch (cause) {
     if (version !== generation) return;
     error.value = cause instanceof ApiError && cause.status === 404
-      ? "尚未查到任务。请保留相同输入再次提交；页面刷新后需重新填写原输入。"
+      ? pending.value?.fingerprint.startsWith("rerun:") ? "尚未查到任务。请从原任务再次点击重新运行。"
+        : "尚未查到任务。请保留相同输入再次提交；页面刷新后需重新填写原输入。"
       : cause instanceof Error ? cause.message : "查询失败";
   } finally { if (version === generation) busy.value = false; }
+}
+async function restartTask() {
+  if (!task.value || !canRerun.value || busy.value || refreshing.value) return;
+  const id = task.value.state.task_id;
+  const fingerprint = "rerun:" + id;
+  if (pending.value && pending.value.fingerprint !== fingerprint) {
+    error.value = "请先查询上一次提交的状态。";
+    return;
+  }
+  const version = generation;
+  busy.value = true; rerunning.value = true; error.value = "";
+  try {
+    if (!pending.value) savePending({ key: crypto.randomUUID(), fingerprint });
+    const result = await rerunTask(id, pending.value!.key);
+    if (version !== generation) return;
+    showTask(result); savePending(null);
+    startTaskStream(result.state.task_id); schedule();
+    announcement.value = "已创建重跑任务。";
+  } catch (cause) {
+    if (version !== generation) return;
+    if (!(cause instanceof ApiError) || !cause.uncertain) savePending(null);
+    error.value = cause instanceof Error ? cause.message : "重新运行失败";
+  } finally {
+    if (version === generation) { busy.value = false; rerunning.value = false; }
+  }
 }
 async function recordReview(decision: ReviewRecord["decision"], reason: string) {
   if (!task.value?.state.patch_hash || busy.value) return;
@@ -397,7 +427,7 @@ function clearPrivateState() {
   generation++; clearTimeout(poll); closeTaskStream(); pollFailures = 0; liveEvents.value = []; traceEvents.value = []; traceCursor = 0;
   task.value = null; preparedTask.value = null; draft.value = emptyDraft(); pending.value = null;
   budgetTokens.value = null; budgetReason.value = ""; pendingBudgetGrant.value = null;
-  busy.value = false; refreshing.value = false; reviewUnknown.value = false;
+  busy.value = false; rerunning.value = false; refreshing.value = false; reviewUnknown.value = false;
   showMemory.value = false; showChat.value = false; showHistory.value = false;
   clarificationAnswer.value = ""; toolOutcomeEvidence.value = "";
   authorizationReason.value = "";
@@ -417,7 +447,7 @@ function signedIn(session: Session) {
     const saved = JSON.parse(sessionStorage.getItem(pendingKey.value) || "null");
     if (saved !== null && (typeof saved !== "object" || typeof saved.key !== "string"
       || !/^[a-zA-Z0-9_-]{8,128}$/.test(saved.key) || typeof saved.fingerprint !== "string"
-      || !/^[a-f0-9]{64}$/.test(saved.fingerprint))) throw new Error("invalid pending submission");
+      || !/^(?:[a-f0-9]{64}|rerun:[a-f0-9]{32})$/.test(saved.fingerprint))) throw new Error("invalid pending submission");
     pending.value = saved;
   }
   catch { error.value = `无法读取本地提交标识，请检查浏览器存储设置（错误编号 ${captureClientError("storage_error")}）。`; }
@@ -567,6 +597,10 @@ onUnmounted(() => { generation++; clearTimeout(poll); closeTaskStream(); window.
             <p v-for="(item, index) in liveEvents" :key="index" class="mono muted">{{ item }}</p>
           </div>
           <button class="text-button" :disabled="refreshing || busy" @click="refresh()">{{ refreshing ? '读取中…' : '刷新状态' }}</button>
+          <button v-if="canRerun" class="button subtle" type="button" :disabled="busy || refreshing"
+            title="使用原始源码和当前环境创建新任务" @click="restartTask">
+            {{ rerunning ? '正在创建…' : '重新运行此任务' }}
+          </button>
         </section>
         <section class="panel"><ReviewPanel :task="task" :busy="busy || running || reviewUnknown" @reviewed="recordReview" /></section>
       </template>
