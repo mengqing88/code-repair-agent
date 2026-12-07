@@ -28,6 +28,8 @@ CHAT_API_STYLE=chat_completions
 
 使用 Responses 接口时将 `CHAT_API_STYLE` 设为 `responses`。模型参数、结构化输出及超时配置见 [模型配置示例](deploy/model.env.example)。
 
+Windows 上完成上述安装和前端构建后，双击根目录的 `Start-Workbench.cmd` 即可启动服务并打开工作台。服务已经运行时直接打开页面。服务运行期间保留启动窗口，按 `Ctrl+C` 停止服务。也可用以下命令启动服务。
+
 ```powershell
 uv run --frozen --no-sync python -m uvicorn code_repair.repair_api:app --host 127.0.0.1 --port 8000
 ```
