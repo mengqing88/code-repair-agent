@@ -663,6 +663,10 @@ def _run_model_tool_rounds(prompt, state, definitions, execute, additional_tool_
     if (external_tools & FIXED_NODE_TOOLS or not definitions or len(definition_names) != len(set(definition_names))
             or any(name not in allowed_tools for name in definition_names)):
         raise WorkflowContractError("模型工具定义超出服务端权限白名单")
+    optional_tools = frozenset(name for name in definition_names
+                               if name.startswith("mcp__") and name in external_tools
+                               and external_write is not None and not external_write(name))
+    tool_options = {"optional_tools": optional_tools} if optional_tools else {}
     contract = RagPatchProposal if state["case_matches"] else PatchProposal
     structured_schema = {"name": contract.__name__, "schema": contract.model_json_schema()}
     conversation = prompt
@@ -716,14 +720,14 @@ def _run_model_tool_rounds(prompt, state, definitions, execute, additional_tool_
             with output_schema(structured_schema):
                 if finalize_reason or context is None:
                     response = (ask_model_with_usage(conversation) if finalize_reason
-                                else ask_model_with_tools(conversation, definitions))
+                                else ask_model_with_tools(conversation, definitions, **tool_options))
                 else:
                     seconds = investigation_seconds - (workflow_clock() - started)
                     outer = current_stage()
                     with stage_scope("patch_investigation", seconds, DEFAULT_MAX_OUTPUT_TOKENS, 10,
                                      reserved_seconds=outer.reserved_seconds if outer else 0.0) as window:
                         try:
-                            response = ask_model_with_tools(conversation, definitions)
+                            response = ask_model_with_tools(conversation, definitions, **tool_options)
                         except Fault as error:
                             if error.code not in {"upstream_timeout", "deadline_exceeded"} or window.remaining() > 0.05:
                                 raise
@@ -783,7 +787,9 @@ def _run_model_tool_rounds(prompt, state, definitions, execute, additional_tool_
             finalize_reason = "tool_batch_exceeds_limit"
             conversation = items
             continue
-        offered = {definition["name"] for definition in definitions}
+        offered = set(definition_names)
+        if response.offered_tools is not None:
+            offered.intersection_update(response.offered_tools)
         prepared, issues = [], {}
         for index, tool in enumerate(response.tool_calls):
             try:

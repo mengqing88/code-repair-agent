@@ -84,14 +84,15 @@ def _estimate_input_tokens(request, *, framing_tokens):
     return tokens + margin + framing_tokens, method.replace("+512", f"+{framing_tokens}")
 
 
-def limit_request_budget(request, settings, *, force_compaction=False):
+def limit_request_budget(request, settings, *, force_compaction=False, optional_tools=frozenset()):
     """Bound output using an explicitly approximate tokenizer estimate."""
     from code_repair.context_compression import fit_request_context
     context = current()
     if context is not None:
         context.check()
     estimate = lambda candidate, **kwargs: _estimate_input_tokens(_wire_request(candidate, settings), **kwargs)
-    request, policy, input_ceiling = fit_request_context(request, settings, estimate, force=force_compaction)
+    request, policy, input_ceiling = fit_request_context(request, settings, estimate,
+        force=force_compaction, optional_tools=optional_tools)
     # 阶段策略只能收紧输出上限：先取阶段上限，再与调用方显式上限取更小值。
     stage_limit = stage_output_token_limit()
     requested_output_limit = output_token_limit() or DEFAULT_MAX_OUTPUT_TOKENS
@@ -151,13 +152,14 @@ def _wire_request(request, settings):
     return chat_request(request, schema_mode(settings), setting("CHAT_REASONING_EFFORT", settings))
 
 
-def _send_context_request(client, request, settings, recovery, *, timeout=60.0):
+def _send_context_request(client, request, settings, recovery, *, timeout=60.0, optional_tools=frozenset()):
     """One context correction per logical model request, independent of network retries."""
     deadline = time.monotonic() + timeout
     while True:
         # 阶段闸门放在循环内：每次真正发送前都重新判定，阶段耗尽时不再多发请求。
         stage_before_request()
-        prepared = limit_request_budget(request, settings, force_compaction=recovery["forced"])
+        prepared = limit_request_budget(request, settings, force_compaction=recovery["forced"],
+                                        optional_tools=optional_tools)
         if recovery.get("rejected") is not None:
             previous = recovery.pop("rejected")
             before, _ = _estimate_input_tokens(_wire_request(previous, settings), framing_tokens=512)
@@ -172,6 +174,7 @@ def _send_context_request(client, request, settings, recovery, *, timeout=60.0):
         if request_remaining <= 0:
             raise Fault("deadline_exceeded", "本次模型请求时间预算已耗尽，未继续发送", category="budget")
         remaining = bounded_timeout(min(request_remaining, timeout))
+        recovery["offered_tools"] = tuple(tool["name"] for tool in prepared.get("tools", ()))
         try:
             options = {"timeout": remaining} if recovery["forced"] or current_stage() else {}
             if api_style(settings) == "chat_completions":
@@ -225,6 +228,7 @@ class ModelCallResult:
     # tool_calls、output_items：工具请求及原始响应项，用于继续同一轮模型对话。
     tool_calls: tuple[ModelToolCall, ...] = ()
     output_items: tuple[dict[str, object], ...] = ()
+    offered_tools: tuple[str, ...] | None = None
 
 
 def _read_setting(settings: dict[str, str | None], primary: str, fallback: str | None = None) -> str:
@@ -383,20 +387,23 @@ def ask_model_with_tools(
     model_input: str | Sequence[Mapping[str, object]],
     tools: Sequence[Mapping[str, object]],
     env_path: Path | None = None,
+    *,
+    optional_tools: frozenset[str] = frozenset(),
 ) -> ModelCallResult:
     """调用一轮函数工具模型，并持久记录解析结果与实际用量。"""
     with traced_call("model.tools", parameters={"input": model_input, "tools": tools},
                      input_data={"input": model_input, "tools": tools}) as call:
-        result = _ask_model_with_tools(model_input, tools, env_path)
+        result = _ask_model_with_tools(model_input, tools, env_path, optional_tools=optional_tools)
         call["result"] = {"text": result.text, "input_tokens": result.input_tokens,
                           "output_tokens": result.output_tokens, "total_tokens": result.total_tokens,
                           "cost_yuan": result.cost_yuan, "output_items": result.output_items,
+                          "offered_tools": result.offered_tools,
                           "tool_calls": [{"call_id": item.call_id, "name": item.name, "arguments": item.arguments}
                                          for item in result.tool_calls]}
         return result
 
 
-def _ask_model_with_tools(model_input, tools, env_path=None):
+def _ask_model_with_tools(model_input, tools, env_path=None, *, optional_tools=frozenset()):
     """调用 Responses API 一轮并解析文字、函数调用和用量。
 
     参数：
@@ -421,7 +428,8 @@ def _ask_model_with_tools(model_input, tools, env_path=None):
     def send(timeout: float):
         """发送一轮工具调用请求，并沿用普通模型调用的结构化输出设置。"""
         with OpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0) as client:
-            return _send_context_request(client, request, settings, context_recovery, timeout=timeout)
+            return _send_context_request(client, request, settings, context_recovery, timeout=timeout,
+                                         optional_tools=optional_tools)
 
     response = call_with_retry(
         "model.chat_completions.tools" if api_style(settings) == "chat_completions" else "model.responses.tools",
@@ -463,6 +471,7 @@ def _ask_model_with_tools(model_input, tools, env_path=None):
         cost_yuan=cost,
         tool_calls=tuple(tool_calls),
         output_items=output_items,
+        offered_tools=context_recovery["offered_tools"],
     )
 
 

@@ -153,8 +153,8 @@ def _wire_view(request):
     return request
 
 
-def fit_request_context(request, settings, estimate, *, force=False):
-    """Return a bounded send view; user messages, instructions and schemas are pinned."""
+def fit_request_context(request, settings, estimate, *, force=False, optional_tools=frozenset()):
+    """Bound the send view while keeping instructions and required tool contracts intact."""
     policy = ContextPolicy.load(settings)
     original = deepcopy(request)
     before, method = estimate(original, framing_tokens=512)
@@ -190,6 +190,28 @@ def fit_request_context(request, settings, estimate, *, force=False):
     metrics = {"window_tokens": policy.window, "output_reserve": policy.reserve, "before_tokens": before,
                "after_tokens": after, "retained_exchanges": chosen_rounds, "total_exchanges": len(history),
                "forced": force, "source_sha256": digest(original.get("input")), "estimation_method": method}
+    if after > limit and optional_tools and isinstance(original.get("tools"), list):
+        tools = original["tools"]
+        removable = sorted((tool for tool in tools if tool.get("name") in optional_tools),
+                           key=lambda tool: estimate({**original, "input": "", "tools": [tool]},
+                                                     framing_tokens=0)[0], reverse=True)
+        omitted_tools = []
+        views = ((original, len(history)), (best, chosen_rounds))
+        for tool in removable:
+            if len(omitted_tools) + 1 == len(tools):
+                break
+            omitted_tools.append(tool["name"])
+            remaining_tools = [item for item in tools if item["name"] not in omitted_tools]
+            for view, retained in views:
+                candidate = {**view, "tools": remaining_tools}
+                size, _ = estimate(candidate, framing_tokens=512)
+                if size < metrics["after_tokens"]:
+                    metrics.update(after_tokens=size, retained_exchanges=retained,
+                                   omitted_tools=list(omitted_tools), offered_tool_count=len(remaining_tools))
+                if size <= limit:
+                    trace("model.context", "tools_reduced", decision="omit_optional_read_only_mcp",
+                          details=metrics)
+                    return _wire_view(candidate), policy, size
     if after > limit:
         trace("model.context", "blocked", details=metrics)
         raise Fault("context_window_exceeded", "原任务、规则和工具契约等必要内容仍超过模型上下文窗口，未发送请求",

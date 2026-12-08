@@ -81,6 +81,7 @@ export interface TestRun {
   stderr: string;
   return_code: number | null;
   passed: boolean;
+  valid?: boolean;
 }
 
 export interface StructuredError {

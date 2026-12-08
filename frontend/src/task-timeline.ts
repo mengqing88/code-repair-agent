@@ -53,10 +53,8 @@ export function buildTimeline(task: RepairTask | null,
   const state = task.state as typeof task.state & {
     adversarial_review?: { approved?: boolean | null } | null;
     review_decision?: string | null;
-    reproduction?: { status?: string; regression?: { baseline?: { valid?: boolean | null } } } | null;
   };
   const reproduction = state.reproduction || {};
-  const baseline = reproduction.regression?.baseline || {};
   const validation = state.validation || null;
   const review = state.adversarial_review || null;
   const candidate = Boolean(state.patch_hash);
@@ -105,14 +103,18 @@ export function buildTimeline(task: RepairTask | null,
     put("application", "not_run", COMMON);
   }
 
-  if (baseline.valid === true) {
-    put("differential", "passed", ["result.json:state.reproduction.regression.baseline"]);
-  } else if (baseline.valid === false) {
-    put("differential", "failed", ["result.json:state.reproduction.regression.baseline"]);
-  } else if (reproduction.regression) {
-    put("differential", "unknown", ["result.json:state.reproduction.regression"]);
-  } else {
+  const differential = candidate && validation?.patch_hash === state.patch_hash ? validation.regression : null;
+  const evidence = ["result.json:state.validation.regression"];
+  if (!differential?.patched) {
     put("differential", "not_run", COMMON);
+  } else if (differential.baseline?.valid !== true || differential.baseline.return_code !== 1) {
+    put("differential", "unknown", evidence);
+  } else if (differential.patched.passed === true) {
+    put("differential", "passed", evidence);
+  } else if (differential.patched.passed === false) {
+    put("differential", "failed", evidence);
+  } else {
+    put("differential", "unknown", evidence);
   }
 
   if (validation?.passed === true) {
