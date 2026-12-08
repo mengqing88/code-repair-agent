@@ -93,10 +93,13 @@ export function buildTimeline(task: RepairTask | null,
     put("generation", "not_run", COMMON);
   }
 
-  if (candidate && validation) {
+  if (candidate && validation?.patch_hash === state.patch_hash) {
     put("application", "passed", ["result.json:state.patch_hash"]);
   } else if (state.error_info?.code === "patch_invalid") {
     put("application", "failed", ["result.json:state.error_info.code"]);
+  } else if (state.status === "failed" && state.error_info?.operation === "apply_patch.effect"
+             && !state.error_info.outcome_unknown) {
+    put("application", "failed", ["result.json:state.error_info.operation"]);
   } else if (candidate) {
     put("application", "unknown", ["result.json:state.patch_hash"]);
   } else {

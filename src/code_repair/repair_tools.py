@@ -1114,10 +1114,14 @@ def collect_test_files(
     collected: set[str] = set()
     for line in output.splitlines():
         item = line.strip()
-        if "::" not in item:
-            continue
-        raw_path = item.split("::", 1)[0].strip()
-        candidate = Path(raw_path)
+        path, separator, _ = item.partition("::")
+        if not separator:
+            # With two quiet flags pytest prints one count per file instead of node IDs.
+            summary = re.fullmatch(r"(.+): [1-9][0-9]*", item)
+            if summary is None:
+                continue
+            path = summary[1]
+        candidate = Path(path.strip())
         try:
             if candidate.is_absolute():
                 relative = candidate.resolve().relative_to(root).as_posix()
