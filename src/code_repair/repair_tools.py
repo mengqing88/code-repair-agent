@@ -1354,9 +1354,29 @@ class RepairToolbox:
             from code_repair.resilience import digest
             contract = self.workspace_root.parent / "mcp-tools.snapshot.json"
             if contract.exists():
-                if json.loads(contract.read_text(encoding="utf-8")) != definitions:
+                try:
+                    frozen = json.loads(contract.read_text(encoding="utf-8"))
+                    expected = {item["name"]: item for item in frozen}
+                    valid = isinstance(frozen, list) and len(expected) == len(frozen)
+                except (OSError, ValueError, TypeError, KeyError):
+                    valid, expected = False, {}
+                live = {item["name"]: item for item in definitions}
+                missing = expected.keys() - live.keys()
+                added = live.keys() - expected.keys()
+                if (not valid or len(live) != len(definitions)
+                        or any(live[name] != expected[name] for name in live.keys() & expected.keys())
+                        or not missing <= self.mcp_client.unavailable_read_tools
+                        or any(name not in self.mcp_client.tool_names or self.mcp_client.is_external_write(name)
+                               for name in added)):
                     self.close_mcp_client()
-                    raise Fault("tool_schema_changed", "工具清单或 Schema 与已记录版本不同", category="validation")
+                    raise Fault("tool_schema_changed", "工具清单或 Schema 与已记录版本不同", category="validation",
+                                next_action="检查 MCP 工具契约或使用当前环境重新创建任务")
+                if added:
+                    self.mcp_client.exclude_tools(added)
+                definitions = [live[name] for name in expected if name in live]
+                if missing or added:
+                    trace("tools.contract", "degraded", decision="use_available_frozen_tools",
+                          details={"unavailable": sorted(missing), "excluded_unfrozen": sorted(added)})
             else:
                 write_once(contract, definitions)
             trace("tools.contract", "verified", result=definitions,

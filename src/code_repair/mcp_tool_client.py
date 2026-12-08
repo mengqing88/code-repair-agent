@@ -193,6 +193,7 @@ class MCPToolClient:
         self.operation_store, self.task_id = operation_store, task_id or "local"
         self.principal = principal
         self._definitions: list[dict[str, object]] = []
+        self._unavailable_read_tools: set[str] = set()
         self._sessions: dict[str, ClientSession] = {}
         self._stack: AsyncExitStack | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -207,6 +208,17 @@ class MCPToolClient:
         """返回已连接且通过配置 allowlist 的模型工具名。"""
         return frozenset(self._bindings)
 
+    @property
+    def unavailable_read_tools(self) -> frozenset[str]:
+        """当前发现轮次因连接瞬时故障不可用的已配置只读工具。"""
+        return frozenset(self._unavailable_read_tools)
+
+    def exclude_tools(self, names: set[str]) -> None:
+        """同时从模型清单、实际分派和备用工具查找中移除这些工具。"""
+        for name in names:
+            self._bindings.pop(name, None)
+        self._definitions[:] = [item for item in self._definitions if item["name"] not in names]
+
     def start(self) -> list[dict[str, object]]:
         """读取配置、连接服务并返回模型可见的工具定义。"""
         if self._closed:
@@ -216,6 +228,7 @@ class MCPToolClient:
             self.warnings.clear()
         if self._started:
             return [dict(item) for item in self._definitions]
+        self._unavailable_read_tools.clear()
         self._started = True
         self._servers = self._load_servers()
         if not self._servers:
@@ -366,6 +379,11 @@ class MCPToolClient:
                 raise
             except Exception as error:
                 await discard_server_stack()
+                if _is_mcp_transient(error):
+                    self._unavailable_read_tools.update(
+                        _model_tool_name(server.name, name)
+                        for name, policy in server.tool_policies.items() if policy.access == "read_only"
+                    )
                 self.warnings.append(f"MCP 服务 {server.name} 连接失败，已跳过（{type(error).__name__}）")
                 trace("mcp.connect", "failed", decision="skip_unavailable_server",
                       details={"server": server.name, "error_type": type(error).__name__})
