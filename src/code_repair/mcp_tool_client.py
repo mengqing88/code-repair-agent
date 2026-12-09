@@ -37,7 +37,8 @@ MAX_TOOL_DESCRIPTION_LENGTH = 1000
 MAX_TOOL_RESULT_CHARS = 20_000
 MAX_TOOL_ARGUMENT_CHARS = 64_000
 MCP_CLIENT_START_TIMEOUT_SECONDS = 60
-MCP_SERVER_START_TIMEOUT_SECONDS = 15
+MCP_CLIENT_START_TIMEOUT_MARGIN_SECONDS = 10
+MCP_SERVER_START_TIMEOUT_SECONDS = 60
 
 
 class MCPConfigurationError(ValueError):
@@ -245,7 +246,14 @@ class MCPToolClient:
             raise MCPConfigurationError("MCP 客户端事件循环无法启动")
         try:
             future = asyncio.run_coroutine_threadsafe(self._open_servers(), self._loop)
-            future.result(timeout=MCP_CLIENT_START_TIMEOUT_SECONDS)
+            # Startup connects servers sequentially. Reserve one per-server window
+            # for each configured endpoint, plus a small margin for loop startup.
+            startup_timeout = max(
+                MCP_CLIENT_START_TIMEOUT_SECONDS,
+                len(self._servers or []) * MCP_SERVER_START_TIMEOUT_SECONDS
+                + MCP_CLIENT_START_TIMEOUT_MARGIN_SECONDS,
+            )
+            future.result(timeout=startup_timeout)
         except FutureTimeoutError:
             self.close()
             raise MCPConfigurationError("MCP 服务初始化超时") from None
