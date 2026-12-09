@@ -12,12 +12,14 @@ import httpx
 import json
 import os
 from pathlib import Path
+import time
 
 from code_repair.paths import PROJECT_ROOT
 import re
 import threading
 from typing import Any, Literal, Mapping
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import jsonschema
 from mcp import ClientSession, StdioServerParameters
@@ -25,7 +27,7 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from code_repair.diagnostics import redact
+from code_repair.diagnostics import exception_chain, redact
 from code_repair.resilience import Fault, call_with_retry, current, digest, error_info, retry_after_seconds, trace
 from code_repair.runtime_config import active_manifest, load_settings, setting
 
@@ -194,6 +196,7 @@ class MCPToolClient:
         self.principal = principal
         self._definitions: list[dict[str, object]] = []
         self._unavailable_read_tools: set[str] = set()
+        self._connection_phases: dict[str, str] = {}
         self._sessions: dict[str, ClientSession] = {}
         self._stack: AsyncExitStack | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -229,6 +232,7 @@ class MCPToolClient:
         if self._started:
             return [dict(item) for item in self._definitions]
         self._unavailable_read_tools.clear()
+        self._connection_phases.clear()
         self._started = True
         self._servers = self._load_servers()
         if not self._servers:
@@ -357,38 +361,82 @@ class MCPToolClient:
         async def open_server(server: MCPServerConfig) -> None:
             server_stack = AsyncExitStack()
             await server_stack.__aenter__()
+            connection_id = uuid4().hex
+            started = time.monotonic()
+            self._connection_phases[server.name] = "transport_connect"
+            registered_before = len(self._definitions)
+            trace("mcp.connect", "started", call_id=connection_id,
+                  details={"server": server.name, "transport": server.transport,
+                           "timeout_seconds": MCP_SERVER_START_TIMEOUT_SECONDS})
 
-            async def discard_server_stack() -> None:
+            async def discard_server_stack(trigger_error: BaseException) -> None:
+                cleanup_started = time.monotonic()
                 try:
                     await server_stack.aclose()
                 except Exception as cleanup_error:
                     self.warnings.append(
                         f"MCP 服务 {server.name} 连接资源清理失败（{type(cleanup_error).__name__}）"
                     )
+                    trace("mcp.connect.cleanup", "failed", call_id=connection_id,
+                          elapsed=time.monotonic() - cleanup_started,
+                          details={"server": server.name, "phase": self._connection_phases.get(
+                              server.name, "unknown"), "trigger_error": _exception_details(trigger_error),
+                              "cleanup_error": _exception_details(cleanup_error)})
+                else:
+                    trace("mcp.connect.cleanup", "succeeded", call_id=connection_id,
+                          elapsed=time.monotonic() - cleanup_started,
+                          details={"server": server.name,
+                                   "phase": self._connection_phases.get(server.name, "unknown"),
+                                   "trigger_error_type": type(trigger_error).__name__})
 
             try:
                 await asyncio.wait_for(
                     self._open_server(server, server_stack, exposed_names),
                     timeout=MCP_SERVER_START_TIMEOUT_SECONDS,
                 )
-            except MCPConfigurationError:
-                await discard_server_stack()
+            except MCPConfigurationError as error:
+                connection_elapsed = time.monotonic() - started
+                await discard_server_stack(error)
+                trace("mcp.connect", "failed", call_id=connection_id,
+                      elapsed=connection_elapsed,
+                      details={"server": server.name, "transport": server.transport,
+                               "phase": self._connection_phases.get(server.name, "unknown"),
+                               "timeout_seconds": MCP_SERVER_START_TIMEOUT_SECONDS,
+                               "error": _exception_details(error)})
                 raise
-            except asyncio.CancelledError:
-                await discard_server_stack()
+            except asyncio.CancelledError as error:
+                connection_elapsed = time.monotonic() - started
+                await discard_server_stack(error)
+                trace("mcp.connect", "cancelled", call_id=connection_id,
+                      elapsed=connection_elapsed,
+                      details={"server": server.name, "transport": server.transport,
+                               "phase": self._connection_phases.get(server.name, "unknown"),
+                               "timeout_seconds": MCP_SERVER_START_TIMEOUT_SECONDS,
+                               "error": _exception_details(error)})
                 raise
             except Exception as error:
-                await discard_server_stack()
+                connection_elapsed = time.monotonic() - started
+                await discard_server_stack(error)
                 if _is_mcp_transient(error):
                     self._unavailable_read_tools.update(
                         _model_tool_name(server.name, name)
                         for name, policy in server.tool_policies.items() if policy.access == "read_only"
                     )
                 self.warnings.append(f"MCP 服务 {server.name} 连接失败，已跳过（{type(error).__name__}）")
-                trace("mcp.connect", "failed", decision="skip_unavailable_server",
-                      details={"server": server.name, "error_type": type(error).__name__})
+                trace("mcp.connect", "failed", call_id=connection_id,
+                      elapsed=connection_elapsed, decision="skip_unavailable_server",
+                      details={"server": server.name, "transport": server.transport,
+                               "phase": self._connection_phases.get(server.name, "unknown"),
+                               "timeout_seconds": MCP_SERVER_START_TIMEOUT_SECONDS,
+                               "error": _exception_details(error)})
             else:
                 stack.push_async_callback(server_stack.aclose)
+                self._connection_phases[server.name] = "complete"
+                trace("mcp.connect", "succeeded", call_id=connection_id,
+                      elapsed=time.monotonic() - started,
+                      details={"server": server.name, "transport": server.transport,
+                               "phase": "complete",
+                               "registered_tool_count": len(self._definitions) - registered_before})
 
         for server in self._servers or []:
             await open_server(server)
@@ -397,6 +445,7 @@ class MCPToolClient:
     async def _open_server(self, server: MCPServerConfig, stack: AsyncExitStack,
                            exposed_names: set[str]) -> None:
         """连接单个 MCP 服务并按策略注册工具；资源归调用方的栈关闭。"""
+        self._connection_phases[server.name] = "transport_connect"
         if server.transport == "stdio":
             parameters = StdioServerParameters(
                 command=server.command or "",
@@ -416,14 +465,17 @@ class MCPToolClient:
             streams = await stack.enter_async_context(
                 streamable_http_client(server.url or "", http_client=client)
             )
+        self._connection_phases[server.name] = "session_initialize"
         session = await stack.enter_async_context(ClientSession(streams[0], streams[1]))
         await session.initialize()
         self._sessions[server.name] = session
+        self._connection_phases[server.name] = "tools_list"
         tools = await self._list_tools(session)
         found = {tool.name: tool for tool in tools}
         missing = sorted(set(server.allow_tools) - set(found))
         if missing:
             self.warnings.append(f"MCP 服务 {server.name} 未提供配置允许的工具：{', '.join(missing)}")
+        self._connection_phases[server.name] = "tool_registration"
         for tool_name in server.allow_tools:
             tool = found.get(tool_name)
             if tool is None:
@@ -967,6 +1019,16 @@ def _is_mcp_transient(error):
         return True
     response = getattr(error, "response", None)
     return getattr(response, "status_code", None) in (429, 500, 502, 503, 504)
+
+
+def _exception_details(error: BaseException) -> dict[str, object]:
+    """Keep bounded exception context without recording request bodies or credentials."""
+    return {
+        "type": type(error).__name__,
+        "module": type(error).__module__,
+        "message": redact(str(error), limit=1000),
+        "chain": exception_chain(error),
+    }
 
 
 def _mcp_read_fault(error):
