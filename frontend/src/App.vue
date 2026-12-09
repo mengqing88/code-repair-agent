@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import type { BudgetKind, RepairTask, ReviewRecord, TaskDraft, TaskTracePage } from "./types";
 import { statusLabels } from "./types";
-import { ApiError, createTask, getRequest, getTask, rerunTask, reviewTask, clarifyTask, extendTaskBudget, authorizeTool, resolveToolOutcome as resolveToolOutcomeApi, taskFingerprint, getSession, logout, setApiSession, type BudgetExtensionRequest, type Session, type User } from "./api";
+import { ApiError, createTask, deleteTask as deleteTaskApi, getRequest, getTask, rerunTask, reviewTask, clarifyTask, extendTaskBudget, authorizeTool, resolveToolOutcome as resolveToolOutcomeApi, taskFingerprint, getSession, logout, setApiSession, type BudgetExtensionRequest, type Session, type User } from "./api";
 import { subscribeTask, type StreamState } from "./task-stream";
 import { buildTimeline, outcomeLabel } from "./task-timeline";
 import { MAX_TOKEN_BUDGET_GRANT, tokenBudgetExtensionBlocker, validTokenBudgetGrant } from "./task-budget";
@@ -21,6 +21,7 @@ const sessionError = ref("");
 const showMemory = ref(false);
 const showChat = ref(false);
 const showHistory = ref(false);
+const historyVersion = ref(0);
 const signingOut = ref(false);
 const clarificationAnswer = ref("");
 const toolOutcomeEvidence = ref("");
@@ -34,9 +35,11 @@ const page = ref<"new" | "prepared" | "review">("new");
 const task = ref<RepairTask | null>(null);
 const preparedTask = ref<TaskDraft | null>(null);
 const announcement = ref("");
+const deletionNotice = ref("");
 const error = ref("");
 const busy = ref(false);
 const rerunning = ref(false);
+const deletingTask = ref(false);
 const refreshing = ref(false);
 let generation = 0;
 let poll: ReturnType<typeof setTimeout> | undefined;
@@ -216,6 +219,7 @@ function newTask() {
   closeTaskStream(); liveEvents.value = []; traceEvents.value = []; traceCursor = 0;
   draft.value = emptyDraft(); preparedTask.value = null; task.value = null;
   error.value = ""; page.value = "new"; remember(null);
+  deletionNotice.value = "";
   announcement.value = "已开始新任务。";
 }
 function prepareTask(payload: TaskDraft) {
@@ -251,6 +255,60 @@ async function refresh(id = task.value?.state.task_id ?? new URL(window.location
 async function openHistoryTask(id: string) {
   showHistory.value = false;
   await refresh(id);
+}
+function clearDeletedTask(id: string) {
+  if (task.value?.state.task_id !== id) return;
+  generation++;
+  clearTimeout(poll);
+  closeTaskStream();
+  clearBudgetGrant(id);
+  task.value = null;
+  preparedTask.value = null;
+  page.value = "new";
+  remember(null);
+  liveEvents.value = [];
+  traceEvents.value = [];
+  traceCursor = 0;
+  reviewUnknown.value = false;
+  clarificationAnswer.value = "";
+  toolOutcomeEvidence.value = "";
+  error.value = "";
+  announcement.value = "任务已删除。独立保存的修复经验和全局操作审计仍保留。";
+}
+async function deleteCurrentTask() {
+  if (!task.value || busy.value || refreshing.value || running.value) return;
+  if (pending.value || reviewUnknown.value) {
+    error.value = "上一个操作结果尚未确认，请先刷新任务状态。";
+    return;
+  }
+  const id = task.value.state.task_id;
+  const confirmed = window.confirm(
+    `永久删除任务 ${id} 及其上传文件、执行副本、Trace 和任务记录？\n\n` +
+      "已保存的修复经验和全局操作审计会保留。外部服务上已完成的操作不会撤销。",
+  );
+  if (!confirmed) return;
+  busy.value = true;
+  deletingTask.value = true;
+  error.value = "";
+  deletionNotice.value = "";
+  const account = user.value?.id;
+  try {
+    const result = await deleteTaskApi(id);
+    if (user.value?.id !== account) return;
+    clearDeletedTask(id);
+    historyVersion.value++;
+    deletionNotice.value = result.cleanup_pending ? "任务已删除。下次启动时会重试清理占用中的文件。" : "任务已删除。";
+  } catch (cause) {
+    if (user.value?.id === account) error.value = cause instanceof Error ? cause.message : "删除任务失败";
+  } finally {
+    if (user.value?.id === account) {
+      busy.value = false;
+      deletingTask.value = false;
+    }
+  }
+}
+function historyTaskDeleted(id: string) {
+  clearDeletedTask(id);
 }
 async function startTask() {
   if (!preparedTask.value || busy.value) return;
@@ -294,6 +352,7 @@ async function recoverSubmission() {
     liveEvents.value = []; startTaskStream(result.state.task_id);
   } catch (cause) {
     if (version !== generation) return;
+    if (cause instanceof ApiError && cause.status === 410) savePending(null);
     error.value = cause instanceof ApiError && cause.status === 404
       ? pending.value?.fingerprint.startsWith("rerun:") ? "尚未查到任务。请从原任务再次点击重新运行。"
         : "尚未查到任务。请保留相同输入再次提交；页面刷新后需重新填写原输入。"
@@ -428,10 +487,12 @@ function clearPrivateState() {
   task.value = null; preparedTask.value = null; draft.value = emptyDraft(); pending.value = null;
   budgetTokens.value = null; budgetReason.value = ""; pendingBudgetGrant.value = null;
   busy.value = false; rerunning.value = false; refreshing.value = false; reviewUnknown.value = false;
+  deletingTask.value = false;
   showMemory.value = false; showChat.value = false; showHistory.value = false;
   clarificationAnswer.value = ""; toolOutcomeEvidence.value = "";
   authorizationReason.value = "";
   page.value = "new"; error.value = ""; announcement.value = "";
+  deletionNotice.value = "";
   user.value = null; setApiSession(null); setDiagnosticSession(null);
 }
 function sessionExpired() {
@@ -499,7 +560,8 @@ onUnmounted(() => { generation++; clearTimeout(poll); closeTaskStream(); window.
     <main v-else class="main-content">
       <MemoryPanel v-if="showMemory" :key="user.id" />
       <ChatPanel v-if="showChat" :key="user.id" />
-      <HistoryPanel v-if="showHistory" :key="user.id" @open="openHistoryTask" />
+      <HistoryPanel v-if="showHistory" :key="`${user.id}:${historyVersion}`" :busy="busy || refreshing"
+        @open="openHistoryTask" @deleted="historyTaskDeleted" />
       <div class="page-heading">
         <div><span class="eyebrow">CODE REPAIR AGENT</span><h1>{{ title }}</h1><p>{{ subtitle }}</p></div>
         <div class="step-indicator" aria-label="当前步骤">
@@ -511,6 +573,7 @@ onUnmounted(() => { generation++; clearTimeout(poll); closeTaskStream(); window.
       <div class="budget-line"><span>默认预算</span><span class="mono">10 次修复重试 · 1200 秒 · 100,000,000 tokens · ¥0.10（需配置价格）</span></div>
       <p v-if="pending" class="preview-notice">存在尚未确认的提交。<button class="text-button" :disabled="busy" @click="recoverSubmission">查询原提交状态</button></p>
       <p v-if="error" class="error-message" role="alert">{{ error }} <button v-if="page !== 'prepared'" class="text-button" :disabled="refreshing" @click="refresh()">重新读取任务</button></p>
+      <p v-if="deletionNotice" class="preview-notice" role="status">{{ deletionNotice }}</p>
       <section v-if="page === 'new'" class="panel">
         <div class="panel-heading"><div><span class="panel-dot" /><h2>任务输入</h2></div><span class="muted">带 * 的字段必填</span></div>
         <TaskComposer v-model="draft" @submit="prepareTask" />
@@ -604,6 +667,10 @@ onUnmounted(() => { generation++; clearTimeout(poll); closeTaskStream(); window.
           <button v-if="canRerun" class="button subtle" type="button" :disabled="busy || refreshing"
             title="使用原始源码和当前环境创建新任务" @click="restartTask">
             {{ rerunning ? '正在创建…' : '重新运行此任务' }}
+          </button>
+          <button class="button danger" type="button" :disabled="busy || refreshing || running"
+            title="删除此任务及其任务副本和执行记录" @click="deleteCurrentTask">
+            {{ deletingTask ? '删除中…' : '删除此任务' }}
           </button>
         </section>
         <section class="panel"><ReviewPanel :task="task" :busy="busy || running || reviewUnknown" @reviewed="recordReview" /></section>

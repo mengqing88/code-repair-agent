@@ -127,16 +127,16 @@ from code_repair.agent_cli import check_source
 from code_repair.knowledge_base import KnowledgeBase
 from code_repair.repair_state import DEFAULT_MAX_MODEL_TOKENS, create_initial_state
 from code_repair.repair_tools import (RepairToolbox, create_checkpoint_workspace, remove_checkpoint_workspace,
-                                      restore_checkpoint_workspace)
+                                      restore_checkpoint_workspace, _remove_task_tree)
 from code_repair.repair_workflow import build_repair_workflow, next_node_after
 from code_repair.recovery_store import (DISPATCH_READY, ProgressStore, initial_progress, setup_recovery, ServiceLock,
-                            source_fingerprint, file_manifest, boot_identity)
+                            source_fingerprint, file_manifest, boot_identity, managed_task_path, assert_plain_path)
 from code_repair.reproduction import reproduce
 from code_repair.operation_store import OperationStore
 from code_repair.docker_executor import cleanup_docker_task, get_execution_backend
 from code_repair.resilience import (Fault, digest, error_info, trace, execution_scope, current,
                         cleanup_scope, run_process, process_identity, stop_recorded_worker, rollback_error, failure_update,
-                        trace_workflow_end, traced_call)
+                        trace_workflow_end, traced_call, recorded_worker_stopped)
 from code_repair.trace_store import read_trace_page
 from code_repair.diagnostics import diagnostic_scope, process_evidence, record_error, redact
 from code_repair.execution_manifest import (SnapshotKnowledge, freeze as freeze_execution_manifest,
@@ -399,6 +399,7 @@ class TaskStore(ProgressStore):
                 f"WHERE {DISPATCH_READY}"
             )
             db.execute("CREATE TABLE IF NOT EXISTS requests (key TEXT PRIMARY KEY, params_hash TEXT NOT NULL, task_id TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS deleted_tasks (id TEXT PRIMARY KEY, user_id TEXT NOT NULL)")
             db.execute("""CREATE TABLE IF NOT EXISTS repair_reviews (
                 task_id TEXT PRIMARY KEY, decision TEXT NOT NULL, reason TEXT NOT NULL,
                 patch_hash TEXT NOT NULL, created_at TEXT NOT NULL)""")
@@ -409,6 +410,52 @@ class TaskStore(ProgressStore):
                 (task_id TEXT NOT NULL, request_id TEXT NOT NULL, parameters TEXT NOT NULL,
                  actor TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(task_id,request_id))""")
         self.accounts = UserAccounts(self.root)
+
+    def reconcile_task_deletion(self, task_id):
+        target = managed_task_path(self, task_id)
+        staging = target.with_name(f".deleting-{task_id}")
+        assert_plain_path(staging)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not staging.exists():
+                return
+            marker = staging / ".delete-task-id"
+            assert_plain_path(marker)
+            if not marker.exists() and not any(staging.iterdir()):
+                staging.rmdir()
+                return
+            if marker.read_text(encoding="ascii") != task_id:
+                raise Fault("task_delete_staging_conflict", "任务删除暂存标记不匹配", category="conflict")
+            deleted = db.execute("SELECT 1 FROM deleted_tasks WHERE id=?", (task_id,)).fetchone()
+            if deleted:
+                for name in ("task", "recovery_backups"):
+                    path = staging / name
+                    assert_plain_path(path)
+                    if path.exists():
+                        _remove_task_tree(path)
+            else:
+                backup = self.root / "recovery_backups" / task_id
+                for name, destination in (("task", target), ("recovery_backups", backup)):
+                    source = staging / name
+                    assert_plain_path(source)
+                    if source.exists():
+                        assert_plain_path(destination)
+                        if destination.exists():
+                            raise Fault("task_delete_staging_conflict", "任务文件与暂存副本同时存在", category="conflict")
+                        os.replace(source, destination)
+            if set(staging.iterdir()) != {marker}:
+                raise Fault("task_delete_staging_conflict", "任务删除暂存目录内仍有文件", category="conflict")
+            marker.unlink()
+            staging.rmdir()
+
+    def recover_task_deletions(self):
+        for staging in (self.root / "tasks").glob(".deleting-*"):
+            match = re.fullmatch(r"\.deleting-([a-f0-9]{32})", staging.name)
+            if match:
+                try:
+                    self.reconcile_task_deletion(match[1])
+                except (OSError, UnicodeError, sqlite3.Error, Fault) as error:
+                    error_info(error, operation="task.delete.cleanup")
 
     def get_owned(self, task_id, user_id):
         # Check ownership before loading a payload or writing task diagnostics.
@@ -443,6 +490,8 @@ class TaskStore(ProgressStore):
         task["updated_at"] = timestamp()
         task_id = task["state"]["task_id"]
         saved = db.execute("SELECT payload FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not saved and db.execute("SELECT 1 FROM deleted_tasks WHERE id=?", (task_id,)).fetchone():
+            raise Fault("task_deleted", "任务已删除，拒绝写入", category="conflict")
         previous = json.loads(saved[0]) if saved else None
         from code_repair.task_lifecycle import validate_transition
         validate_transition(previous, task)
@@ -504,12 +553,19 @@ class TaskStore(ProgressStore):
             row = db.execute("SELECT params_hash, task_id FROM requests WHERE key=?", (f"{user_id}:{key}" if user_id else key,)).fetchone()
             if row is None and user_id == self.accounts.legacy_owner():
                 legacy = db.execute("SELECT params_hash, task_id FROM requests WHERE key=?", (key,)).fetchone()
-                if legacy and self.accounts.owner(legacy[1]) == user_id:
-                    row = legacy
-        if not row:
-            return None
+                if legacy:
+                    owner = db.execute("SELECT user_id FROM task_owners WHERE task_id=? "
+                                       "UNION ALL SELECT user_id FROM deleted_tasks WHERE id=?",
+                                       (legacy[1], legacy[1])).fetchone()
+                    if owner == (user_id,) or (owner is None and user_id is None):
+                        row = legacy
+            if not row:
+                return None
+            deleted = db.execute("SELECT user_id FROM deleted_tasks WHERE id=?", (row[1],)).fetchone()
         if parameters is not None and row[0] != digest(parameters):
             raise HTTPException(409, "幂等键已用于不同任务参数")
+        if deleted and (deleted[0] == user_id or user_id is None):
+            raise HTTPException(410, "原任务已删除，请用新的请求重新提交")
         return self.get_owned(row[1], user_id) if user_id else self.get(row[1])
 
     def account_task_usage(self, db, user_id):
@@ -799,6 +855,12 @@ class TaskStreamCache:
             while len(self._pages) > self.capacity:
                 self._pages.pop(next(iter(self._pages)), None)
         return page
+
+    def forget_task(self, task_id: str):
+        with self._lock:
+            self._tasks.pop(task_id, None)
+            for key in [key for key in self._pages if Path(key[0]).parent.name == task_id]:
+                self._pages.pop(key)
 
 
 class RepairRunner:
@@ -1345,6 +1407,167 @@ class RepairRunner:
             future.add_done_callback(completed)
         else:
             self.submitted.discard(task_id)
+
+    @staticmethod
+    def _table_exists(db, schema, name):
+        return db.execute(
+            f"SELECT 1 FROM {schema}.sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone() is not None
+
+    @classmethod
+    def _task_has_unsettled_operations(cls, db, schema, task_id):
+        if cls._table_exists(db, schema, "operations"):
+            if db.execute(
+                f"SELECT 1 FROM {schema}.operations WHERE task_id=? AND status IN ('prepared','started','unknown') LIMIT 1",
+                (task_id,),
+            ).fetchone():
+                return True
+        if cls._table_exists(db, schema, "operation_resource_locks"):
+            if db.execute(
+                f"SELECT 1 FROM {schema}.operation_resource_locks WHERE task_id=? LIMIT 1", (task_id,)
+            ).fetchone():
+                return True
+        if cls._table_exists(db, schema, "shared_resource_claims") and cls._table_exists(db, schema, "operations"):
+            if db.execute(
+                f"""SELECT 1 FROM {schema}.shared_resource_claims claim
+                    JOIN {schema}.operations operation ON operation.key=claim.operation_key
+                    WHERE operation.task_id=? LIMIT 1""",
+                (task_id,),
+            ).fetchone():
+                return True
+        if cls._table_exists(db, schema, "tool_outbox"):
+            if db.execute(
+                f"SELECT 1 FROM {schema}.tool_outbox WHERE task_id=? AND status IN ('pending','ready','delivering') LIMIT 1",
+                (task_id,),
+            ).fetchone():
+                return True
+        if cls._table_exists(db, schema, "tool_authorizations"):
+            if db.execute(
+                f"SELECT 1 FROM {schema}.tool_authorizations WHERE task_id=? AND status IN ('pending','approved') LIMIT 1",
+                (task_id,),
+            ).fetchone():
+                return True
+        return False
+
+    def delete_task(self, task_id, principal):
+        if not re.fullmatch(r"[a-f0-9]{32}", task_id):
+            raise HTTPException(404, "任务不存在")
+        with self.lock, self.submit_lock:
+            self._delete_owned_task(task_id, principal)
+        cleanup_pending = not self._finish_task_deletion(task_id)
+        self.stream_cache.forget_task(task_id)
+        return {"deleted": True, "task_id": task_id, "cleanup_pending": cleanup_pending}
+
+    def _finish_task_deletion(self, task_id):
+        try:
+            self.store.reconcile_task_deletion(task_id)
+        except (OSError, UnicodeError, sqlite3.Error, Fault) as error:
+            error_info(error, operation="task.delete.cleanup")
+            return False
+        return True
+
+    def _delete_owned_task(self, task_id, principal):
+        staged_here = False
+        try:
+            try:
+                with self.store.connect() as db:
+                    db.execute("ATTACH DATABASE ? AS operation_store", (str(self.operations.path),))
+                    db.execute("BEGIN IMMEDIATE")
+                    row = db.execute(
+                        "SELECT t.payload,o.user_id FROM tasks t LEFT JOIN task_owners o ON o.task_id=t.id WHERE t.id=?",
+                        (task_id,),
+                    ).fetchone()
+                    if row is None:
+                        deleted_owner = db.execute("SELECT user_id FROM deleted_tasks WHERE id=?", (task_id,)).fetchone()
+                        if deleted_owner == (principal,):
+                            return
+                        raise HTTPException(404, "任务不存在")
+                    if row[1] != principal:
+                        raise HTTPException(404, "任务不存在")
+
+                    task = json.loads(row[0])
+                    state = task.get("state") or {}
+                    progress = task.get("progress") or {}
+                    status = state.get("status")
+                    queued_unclaimed = (
+                        task.get("execution") == "queued" and status == "queued"
+                        and progress.get("run_id") is None
+                    )
+                    idle_deletable = (
+                        task.get("execution") == "idle"
+                        and status in {"needs_input", "reviewable", "succeeded", "cancelled",
+                                       "failed", "budget_exceeded", "timed_out"}
+                    )
+                    if not (queued_unclaimed or idle_deletable):
+                        raise HTTPException(409, "任务仍在执行或状态不允许删除；请等它暂停后重试")
+                    worker = task.get("worker") or {}
+                    # The supervisor records cessation and revokes the run in the same write.
+                    # A recycled or inaccessible Windows PID cannot contradict that receipt.
+                    stop_recorded = (
+                        task.get("worker_stop_unconfirmed") is False
+                        and bool(worker.get("token"))
+                        and worker["token"] in progress.get("revoked_runs", [])
+                    )
+                    if (task_id in self.submitted or task.get("worker_stop_unconfirmed")
+                            or not (stop_recorded or recorded_worker_stopped(worker))):
+                        raise HTTPException(409, "无法确认任务 worker 已停止，暂不能删除")
+                    if (progress.get("run_id") or progress.get("in_flight") or progress.get("pending_calls")
+                            or progress.get("interrupted") or progress.get("clock")
+                            or task.get("redelivery_restore")
+                            or (progress.get("recovery") or {}).get("status") in {"working", "rollback_pending"}
+                            or (state.get("error_info") or {}).get("outcome_unknown")):
+                        raise HTTPException(409, "任务有在途执行或结果待核对，完成核对后才能删除")
+                    if db.execute(
+                        "SELECT 1 FROM recovery_jobs WHERE task_id=? AND phase IN "
+                        "('capturing','prepared','working','rolling_back') LIMIT 1", (task_id,)
+                    ).fetchone():
+                        raise HTTPException(409, "任务的中断恢复尚未完成，暂不能删除")
+                    if (self._task_has_unsettled_operations(db, "main", task_id)
+                            or self._task_has_unsettled_operations(db, "operation_store", task_id)):
+                        raise HTTPException(409, "任务有关联的待执行授权或外部操作，请先处理后再删除")
+
+                    task_directory = managed_task_path(self.store, task_id)
+                    backup_directory = self.store.root / "recovery_backups" / task_id
+                    assert_plain_path(backup_directory)
+                    staging = task_directory.with_name(f".deleting-{task_id}")
+                    assert_plain_path(staging)
+                    if staging.exists():
+                        raise HTTPException(409, "任务删除正在恢复，请稍后重试")
+                    if task_directory.exists() or backup_directory.exists():
+                        staging.mkdir(parents=True)
+                        marker = staging / ".delete-task-id"
+                        try:
+                            with marker.open("x", encoding="ascii") as stream:
+                                stream.write(task_id)
+                                stream.flush()
+                                os.fsync(stream.fileno())
+                        except OSError:
+                            marker.unlink(missing_ok=True)
+                            staging.rmdir()
+                            raise
+                        staged_here = True
+                        for source, name in ((task_directory, "task"), (backup_directory, "recovery_backups")):
+                            if source.exists():
+                                os.replace(source, staging / name)
+
+                    db.execute("DELETE FROM dead_letter_decisions WHERE id IN "
+                               "(SELECT id FROM task_dead_letters WHERE task_id=?)", (task_id,))
+                    task_tables = {
+                        "tasks": "id", "task_owners": "task_id",
+                        "repair_reviews": "task_id", "budget_extensions": "task_id",
+                        "execution_epochs": "task_id", "recovery_jobs": "task_id",
+                        "task_dead_letters": "task_id",
+                    }
+                    for table, column in task_tables.items():
+                        db.execute(f"DELETE FROM {table} WHERE {column}=?", (task_id,))
+                    db.execute("INSERT INTO deleted_tasks VALUES (?,?)", (task_id, principal))
+            except BaseException:
+                if staged_here:
+                    self._finish_task_deletion(task_id)
+                raise
+        except OSError as error:
+            raise Fault("task_delete_filesystem", "任务文件暂时无法移入删除目录，请关闭占用文件的程序后重试",
+                        category="conflict") from error
 
     def rerun(self, task_id, principal, key=None, *, current_environment=False, source_address="local"):
         """Create a new execution from the recorded baseline, never reuse review/authorization."""
@@ -2138,6 +2361,7 @@ def create_app(data_root: Path | None = None):
         try:
             with diagnostic_scope(path=root / "errors.jsonl", operation="api.startup"):
                 try:
+                    runner.store.recover_task_deletions()
                     runner.store.recover_interrupted()
                     from code_repair.recovery_manager import RecoveryManager
                     RecoveryManager(runner).recover_pending()
@@ -2225,7 +2449,7 @@ def create_app(data_root: Path | None = None):
                     if request.headers.get("X-Account-ID") and request.headers["X-Account-ID"] != user["id"]:
                         raise Fault("account_changed", "账号已在其他页面切换，请重新登录", category="permission")
                     path = root / "users" / user["id"] / "errors.jsonl"
-                    if match:
+                    if match and request.method != "DELETE":
                         runner.store.get_owned(match[1], user["id"])
                         task_id = match[1]
                         path = root / "tasks" / task_id / "errors.jsonl"
@@ -2618,6 +2842,10 @@ def create_app(data_root: Path | None = None):
     @app.get("/api/tasks/{task_id}")
     def get(task_id: str, request: Request):
         return runner.task_with_pending_operations(runner.store.get_owned(task_id, request.state.user["id"]))
+
+    @app.delete("/api/tasks/{task_id}")
+    def delete_task(task_id: str, request: Request):
+        return runner.delete_task(task_id, request.state.user["id"])
 
     @app.post("/api/tasks/{task_id}/clarification", status_code=202)
     def clarify_task(task_id: str, value: ClarificationInput, request: Request):

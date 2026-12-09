@@ -102,7 +102,7 @@ def _settings_and_mcp():
                 label = f"{trail}.{key}"
                 if sensitive_name(key) and isinstance(value, str) and value:
                     match = re.fullmatch(
-                        r"(?:(?:Bearer|Basic)\s+)?\$\{([A-Za-z_][A-Za-z0-9_]*)\}",
+                        r"(?:(?:Sentry-Bearer|Bearer|Basic)\s+)?\$\{([A-Za-z_][A-Za-z0-9_]*)\}",
                         value, flags=re.IGNORECASE)
                     if match:
                         name = match.group(1)
@@ -125,9 +125,9 @@ def _settings_and_mcp():
                     values[name] = effective(name)
             if any(sensitive_name(name) for name in refs):
                 safe_template = re.fullmatch(
-                    r"(?:(?:Bearer|Basic)\s+)?\$\{[A-Za-z_][A-Za-z0-9_]*\}|"
+                    r"(?:(?:Sentry-Bearer|Bearer|Basic)\s+)?\$\{[A-Za-z_][A-Za-z0-9_]*\}|"
                     r"[A-Za-z0-9_.-]*(?:token|secret|password|credential|api[_-]?key|authorization)"
-                    r"\s*[:=]\s*(?:(?:Bearer|Basic)\s+)?\$\{[A-Za-z_][A-Za-z0-9_]*\}",
+                    r"\s*[:=]\s*(?:(?:Sentry-Bearer|Bearer|Basic)\s+)?\$\{[A-Za-z_][A-Za-z0-9_]*\}",
                     item, flags=re.IGNORECASE)
                 if not safe_template:
                     unresolved.append(trail)

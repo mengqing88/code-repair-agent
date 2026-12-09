@@ -11,6 +11,8 @@ uv run --frozen --no-sync python -m uvicorn code_repair.repair_api:app --host 12
 
 默认任务后端为 Docker。面向不可信用户时设置 `REPAIR_DEPLOYMENT_MODE=untrusted` 和 `REPAIR_EXECUTION_MODE=docker`，使用上传或粘贴入口。镜像、挂载与权限见 [Docker runner](docker/runner/README.md)。
 
+Windows 安装 Docker Desktop 后，可双击仓库根目录的 `Start-Workbench.cmd`。启动器会确保 Docker 使用 Linux Engine，并等待最多 120 秒；Engine 未就绪时不会启动 API。
+
 ## 可选服务
 
 - **模型**　[模型接口与超时](model.env.example) 和 [上下文参数](context.env.example) 可按实际提供方调整。

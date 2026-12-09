@@ -320,10 +320,22 @@ def _validate_comparison_evidence(comparison, execution, evidence_options=()):
 
 
 def _script_failure_kind(execution, files, source_dir, script_dir):
-    """Retry only known harness errors whose final traceback frame is the generated script."""
+    """Retry known generated-script failures, including package import context errors."""
     stderr = str(execution.get("stderr", ""))
     frames = re.findall(r'File "([^"]+)", line \d+', stderr)
-    if execution.get("timed_out") or not frames or Path(frames[-1]).name != "reproduce.py":
+    if execution.get("timed_out") or not frames:
+        return None
+    try:
+        script = (script_dir / "reproduce.py").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        script = ""
+    dotted_run_name = re.search(
+        r"run_name\s*=\s*['\"][A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+['\"]", script)
+    if ("runpy.run_path" in script and dotted_run_name
+            and "ImportError: cannot import name" in stderr
+            and any(Path(frame).name == "reproduce.py" for frame in frames)):
+        return "script_package_import_error"
+    if Path(frames[-1]).name != "reproduce.py":
         return None
     if "ValueError: expected ':' after conversion specifier" in stderr:
         return "script_format_error"
@@ -492,7 +504,9 @@ def _reproduce(
                 "给出仅用于触发原始问题并打印真实结果的 Python 脚本。可导入源码、调用函数，"
                 "或用 runpy.run_path 直接运行脚本；不要修复或改写源码，不启动子进程、安装依赖或访问网络。"
                 "执行器已注入 pathlib.Path 类型的 SOURCE_ROOT，始终指向源码副本根目录。"
-                "使用 runpy.run_path(str(SOURCE_ROOT / 相对文件名)) 访问源码。"
+                "对于 src/ 下的包或使用相对导入的模块，把 SOURCE_ROOT / 'src' 加入 sys.path 后，"
+                "用 importlib.import_module 或正常 import 语句导入；不要用 runpy.run_path 执行包模块，"
+                "因为 run_name 不会为 runpy 设置包上下文。runpy.run_path 只用于独立脚本。"
                 "Docker 内源码在 /workspace，复现脚本挂载于 /task/reproduce.py；不要使用宿主机绝对路径。"
                 "打印实际结果时使用简单的 print 或合法 f-string，不要使用 !r!s 等双重转换格式。"
             )
@@ -583,8 +597,16 @@ def _reproduce(
                 if not kind or attempt == 1:
                     break
                 trace("reproduction.script", "correction_requested", details={"reason": kind, "limit": 1})
-                corrected, _ = generate_object(plan_prompt + "\n复现脚本自身存在已确认的格式或源码定位错误。"
-                    "保持原报告、源码及预期不变，只修正复现脚本，不得伪造结果。最多重试一次。\n"
+                correction_instructions = (
+                    "复现脚本自身存在已确认的格式或源码定位错误。保持原报告、源码及预期不变，"
+                    "只修正复现脚本，不得伪造结果。最多重试一次。\n")
+                if kind == "script_package_import_error":
+                    correction_instructions += (
+                        "这次 ImportError 由脚本使用带点号的 runpy.run_path(run_name=...) 执行包模块引起，"
+                        "尚未运行到目标函数；这是已确认的脚本错误，不是报告信息不足，"
+                        "不得请求用户澄清。请改用 SOURCE_ROOT / 'src' 配合正常包导入，再实际调用目标函数。\n")
+                corrected, _ = generate_object(plan_prompt + "\n" + correction_instructions
+                    + "保持原始证据和验收预期不变。\n"
                     + json.dumps({"previous_script": record["reproduction_code"], "execution": execution,
                                   "script_error": kind}, ensure_ascii=False),
                     call, ReproductionPlan, validate=validate_plan, max_corrections=0)

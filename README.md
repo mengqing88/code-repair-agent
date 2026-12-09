@@ -6,7 +6,7 @@
 
 ## 安装与启动
 
-需要 Git、Python 3.11 或更新版本、uv 和 Node.js 24。默认用 Docker 执行待修复代码，需启动 Linux 容器引擎。
+需要 Git、Python 3.11 或更新版本、uv、Node.js 24 和 Docker Desktop。默认用 Docker 执行待修复代码，需要 Linux 容器引擎。Windows 启动脚本会检查并启动 Docker Desktop，确保切换到 Linux 容器后再启动工作台。
 
 在仓库根目录执行：
 
@@ -28,7 +28,7 @@ CHAT_API_STYLE=chat_completions
 
 使用 Responses 接口时将 `CHAT_API_STYLE` 设为 `responses`。模型参数、结构化输出及超时配置见 [模型配置示例](deploy/model.env.example)。
 
-Windows 上完成上述安装和前端构建后，双击根目录的 `Start-Workbench.cmd` 即可启动服务并打开工作台。服务已经运行时直接打开页面。服务运行期间保留启动窗口，按 `Ctrl+C` 停止服务。也可用以下命令启动服务。
+Windows 上完成上述安装和前端构建后，双击根目录的 `Start-Workbench.cmd` 即可启动 Docker Desktop（如果尚未运行）、等待 Linux Engine 就绪、启动服务并打开工作台。Docker 最多等待 120 秒，未就绪时工作台不会启动。服务已经运行时直接打开页面。服务运行期间保留启动窗口，按 `Ctrl+C` 停止服务。也可用以下命令启动服务。
 
 ```powershell
 uv run --frozen --no-sync python -m uvicorn code_repair.repair_api:app --host 127.0.0.1 --port 8000
@@ -42,7 +42,7 @@ macOS 或 Linux 将上述 `npm.cmd` 换成 `npm`。仅处理可信的本地代�
 
 1. 选择文件、文件夹、ZIP 或固定 commit 的本地 Git 仓库，也可粘贴代码。
 2. 填写问题、触发条件和预期行为。可提供固定的复现命令和测试范围。
-3. 查看复现、补丁 diff 和测试证据。任务到达待审核状态后，可接受或拒绝候选。通过测试的候选须经实际审核后才能进入成功经验库。
+3. 查看复现、补丁 diff 和测试证据。任务到达待审核状态后，可接受或拒绝候选。通过测试的候选须经实际审核后才能进入成功经验库。任务历史区可删除已停止且没有待核对操作的任务，运行中的任务需先停止并完成结果核对。
 
 CLI 参数可通过以下命令查看：
 

@@ -289,6 +289,8 @@ class MCPToolClient:
             else:
                 payload = json.loads(path.read_text(encoding="utf-8-sig"))
             config = MCPConfigFile.model_validate(payload)
+        except MCPConfigurationError:
+            raise
         except (OSError, UnicodeError, json.JSONDecodeError, ValidationError, ValueError):
             raise MCPConfigurationError(f"MCP 配置文件无效：{path}") from None
         dotenv_values_map = load_settings(self.env_path)

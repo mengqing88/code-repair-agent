@@ -122,6 +122,11 @@ export const getTask = (id: string) => request<RepairTask>(`/api/tasks/${encodeU
 export const rerunTask = (id: string, key: string) =>
   request<RepairTask>(`/api/tasks/${encodeURIComponent(id)}/rerun?current_environment=true`,
     undefined, key, validTask, "POST", 180_000);
+export const deleteTask = (id: string) =>
+  request<{ deleted: true; task_id: string; cleanup_pending: boolean }>(
+    `/api/tasks/${encodeURIComponent(id)}`, undefined, undefined,
+    value => value?.deleted === true && value?.task_id === id && typeof value?.cleanup_pending === "boolean",
+    "DELETE", 120_000);
 
 const validSummary = (value: any) => /^[a-f0-9]{32}$/.test(value?.task_id || "")
   && typeof value?.status === "string" && ["queued", "running", "idle"].includes(value?.execution || "")
