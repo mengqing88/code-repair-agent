@@ -3,6 +3,36 @@ import type { ProjectFileInput } from "./types";
 export const MAX_ARCHIVE_BYTES = 100_000_000;
 export const MAX_PROJECT_BYTES = 500_000_000;
 export const MAX_FILE_BYTES = 20_000_000;
+export const MAX_ERROR_REPORT_BYTES = 400_000;
+export const MAX_ERROR_REPORT_CHARS = 100_000;
+const errorReportExtensions = new Set([".txt", ".md", ".log", ".json", ".yaml", ".yml", ".xml", ".csv"]);
+
+export async function readErrorReport(file: Pick<File, "name" | "size" | "arrayBuffer">): Promise<string> {
+  const extension = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
+  if (!errorReportExtensions.has(extension)) {
+    throw new Error("错误报告只支持 UTF-8 文本文件：TXT、Markdown、日志、JSON、YAML、XML 或 CSV。");
+  }
+  if (file.size > MAX_ERROR_REPORT_BYTES) {
+    throw new Error("错误报告文件不能超过 400 KB。");
+  }
+  let bytes: ArrayBuffer;
+  try {
+    bytes = await file.arrayBuffer();
+  } catch {
+    throw new Error("错误报告读取失败，请重新选择。");
+  }
+  let content: string;
+  try {
+    content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error("错误报告必须是有效的 UTF-8 文本文件。");
+  }
+  if (!content.trim()) throw new Error("错误报告文件内容为空。");
+  if (Array.from(content).length > MAX_ERROR_REPORT_CHARS) {
+    throw new Error("错误报告最多 100,000 个字符，请精简后重新上传。");
+  }
+  return content;
+}
 
 export function validateArchive(file: Pick<File, "name" | "size">): void {
   if (!file.name.toLowerCase().endsWith(".zip") || file.size > MAX_ARCHIVE_BYTES) {

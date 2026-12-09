@@ -154,7 +154,7 @@ function startTaskStream(id: string) {
 }
 function emptyDraft(): TaskDraft {
   return { sourceType: "code_file", path: "", revision: "", codeText: "", fileName: "",
-    fileContent: null, errorReport: "", testTarget: "", language: "auto", testCommand: "", reproduceCommand: "", regressionCommand: "" };
+    fileContent: null, errorReport: "", errorReportFileName: null, testTarget: "", language: "auto", testCommand: "", reproduceCommand: "", regressionCommand: "" };
 }
 const draft = ref<TaskDraft>(emptyDraft());
 const running = computed(() => task.value !== null && task.value.execution !== "idle");
@@ -524,7 +524,11 @@ onUnmounted(() => { generation++; clearTimeout(poll); closeTaskStream(); window.
           <div><dt>测试命令</dt><dd class="mono">{{ preparedTask.testCommand || (preparedTask.language === 'python' ? `pytest ${preparedTask.testTarget || '.'}` : '未配置') }}</dd></div>
           <div v-if="preparedTask.confirmedPlan"><dt>已确认计划</dt><dd class="mono">{{ preparedTask.confirmedPlan.plan_sha256 }}</dd></div>
         </dl>
-        <div class="report-preview"><span class="eyebrow">错误报告</span><p>{{ preparedTask.errorReport }}</p></div>
+        <div class="report-preview">
+          <span class="eyebrow">错误报告</span>
+          <p v-if="preparedTask.errorReportFileName" class="input-hint">来自文件 {{ preparedTask.errorReportFileName }}</p>
+          <p>{{ preparedTask.errorReport }}</p>
+        </div>
         <p class="preview-notice"><span class="status-dot" />代码将在任务副本中执行。请使用可信代码；未收集到测试不会判为通过。</p>
         <div class="composer-footer">
           <button class="button subtle" type="button" :disabled="busy" @click="page = 'new'">继续编辑</button>

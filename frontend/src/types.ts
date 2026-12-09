@@ -14,6 +14,7 @@ export interface TaskDraft {
   projectFiles?: ProjectFileInput[] | null;
   archiveBase64?: string | null;
   errorReport: string;
+  errorReportFileName?: string | null;
   testTarget: string;
   language: string;
   testCommand: string;

@@ -3,7 +3,7 @@ import { computed, ref, watch } from "vue";
 import type { RepairPlan, SourceType, TaskDraft } from "../types";
 import AppIcon from "./AppIcon.vue";
 import { planPayload, previewPlan } from "../api";
-import { fileBase64, readProjectFolder, validateArchive } from "../project-upload";
+import { fileBase64, readErrorReport, readProjectFolder, validateArchive } from "../project-upload";
 
 // draft：父组件提供的表单草稿；emit：通知父组件确认已校验的输入。
 const draft = defineModel<TaskDraft>({ required: true });
@@ -12,6 +12,7 @@ const error = ref("");
 const fileInput = ref<HTMLInputElement | null>(null);
 const folderInput = ref<HTMLInputElement | null>(null);
 const archiveInput = ref<HTMLInputElement | null>(null);
+const reportInput = ref<HTMLInputElement | null>(null);
 const importNotice = ref("");
 const reading = ref(false);
 const sourceOptions: {
@@ -117,6 +118,27 @@ async function readSelectedFile(event: Event) {
   }
 }
 
+async function readSelectedReport(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  const targetDraft = draft.value;
+  error.value = "";
+  reading.value = true;
+  try {
+    const report = await readErrorReport(file);
+    if (draft.value === targetDraft) {
+      targetDraft.errorReport = report;
+      targetDraft.errorReportFileName = file.name;
+    }
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : "错误报告读取失败。";
+  } finally {
+    reading.value = false;
+    input.value = "";
+  }
+}
+
 /** 只读修复计划：只由服务端按已填配置生成，输入变化后旧计划自动失效。 */
 const plan = ref<RepairPlan | null>(null);
 const planError = ref("");
@@ -133,14 +155,18 @@ async function preview(value = "") {
   if (reading.value || previewing.value) return;
   if (!draft.value.errorReport.trim()) { planError.value = "请先填写错误报告。"; return; }
   if (value && !plan.value) { planError.value = "请先生成计划再提交更正。"; return; }
+  const inputKey = planInputKey.value;
   previewing.value = true; planError.value = "";
   try {
     const result = await previewPlan(draft.value, value ? plan.value : null, value);
+    if (planInputKey.value !== inputKey) return;
     plan.value = result.plan;
     correction.value = "";
     confirmedPlan.value = null;
   } catch (cause) {
-    planError.value = cause instanceof Error ? cause.message : "计划预览失败。";
+    if (planInputKey.value === inputKey) {
+      planError.value = cause instanceof Error ? cause.message : "计划预览失败。";
+    }
   } finally { previewing.value = false; }
 }
 function confirmPlan() {
@@ -320,9 +346,26 @@ function submit() {
         v-model="draft.errorReport"
         rows="5"
         :placeholder="'描述预期行为、实际结果和触发步骤。\n如果有报错堆栈，也可以直接粘贴在这里。'"
+        :disabled="reading"
+        @input="draft.errorReportFileName = null"
+      />
+      <div class="report-upload-row">
+        <button type="button" class="button subtle" :disabled="reading" @click="reportInput?.click()">
+          <AppIcon name="upload" />{{ reading ? "读取中…" : "上传报告文件" }}
+        </button>
+        <span v-if="draft.errorReportFileName" class="input-hint">已读取 {{ draft.errorReportFileName }}</span>
+      </div>
+      <input
+        ref="reportInput"
+        type="file"
+        accept=".txt,.md,.log,.json,.yaml,.yml,.xml,.csv"
+        class="visually-hidden"
+        tabindex="-1"
+        aria-label="上传错误报告文件"
+        @change="readSelectedReport"
       />
       <p class="input-hint">
-        报告不完整时先补全复现文档；发现问题不一致时向你确认。
+        支持 UTF-8 的 TXT、Markdown、日志、JSON、YAML、XML 和 CSV。文件最多 400 KB，正文最多 100,000 个字符。成功导入后会替换当前报告，可继续编辑。
       </p>
     </div>
     <details class="test-settings">
