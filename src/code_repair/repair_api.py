@@ -123,6 +123,7 @@ def _allowed_request_origin(origin: str, authority: str, public_origins: set[str
     except ValueError:
         return False
 
+from code_repair.account_quota import TERMINAL_STATUSES
 from code_repair.agent_cli import check_source
 from code_repair.knowledge_base import KnowledgeBase
 from code_repair.repair_state import DEFAULT_MAX_MODEL_TOKENS, create_initial_state
@@ -650,7 +651,6 @@ class TaskStore(ProgressStore):
         领取同一账号多个任务而越过活跃上限。排除当前任务本身，避免待审核
         任务因自身占位而永远无法被重新领取。
         """
-        from code_repair.account_quota import TERMINAL_STATUSES
         marks = ",".join("?" for _ in TERMINAL_STATUSES)
         row = db.execute(
             f"""SELECT COUNT(*) FROM (
@@ -1511,7 +1511,19 @@ class RepairRunner:
                     if (task_id in self.submitted or task.get("worker_stop_unconfirmed")
                             or not (stop_recorded or recorded_worker_stopped(worker))):
                         raise HTTPException(409, "无法确认任务 worker 已停止，暂不能删除")
-                    if (progress.get("run_id") or progress.get("in_flight") or progress.get("pending_calls")
+                    pending_calls = progress.get("pending_calls") or []
+                    # Once execution has ended, unknown model usage alone cannot leave a tool write in flight.
+                    pending_usage_only = status in TERMINAL_STATUSES and all(
+                        isinstance(call, dict) and call.get("status") == "unknown"
+                        and call.get("operation") in (
+                            "model.chat_completions", "model.chat_completions.tools",
+                            "model.responses", "model.responses.tools",
+                            "model.embeddings", "model.embeddings.batch",
+                        )
+                        for call in pending_calls
+                    )
+                    if (progress.get("run_id") or progress.get("in_flight")
+                            or (pending_calls and not pending_usage_only)
                             or progress.get("interrupted") or progress.get("clock")
                             or task.get("redelivery_restore")
                             or (progress.get("recovery") or {}).get("status") in {"working", "rollback_pending"}
