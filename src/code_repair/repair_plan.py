@@ -96,7 +96,7 @@ def build_plan(task_input, *, task_id=None, manifest_sha256=None,
     facts = [
         f"代码来源类型：{source_type}",
         f"语言配置：{language}",
-        f"任务时限：{projection.get('runtime_seconds', 1200.0)} 秒",
+        f"任务时限：{projection.get('runtime_seconds', 18_000.0)} 秒",
         "权限、可改路径与执行命令由服务端在任务创建时冻结，计划不授权任何操作",
         "补丁应用、测试执行与审查仍由固定节点执行，计划阶段不执行任何命令",
     ]

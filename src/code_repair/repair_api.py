@@ -189,7 +189,7 @@ class TaskInput(BaseModel):
     test_command: str = Field(default="", max_length=4096)
     reproduce_command: str = Field(default="", max_length=4096)
     regression_command: str = Field(default="", max_length=4096)
-    runtime_seconds: float = Field(default=1200.0, gt=0, le=3600, allow_inf_nan=False)
+    runtime_seconds: float = Field(default=18_000.0, gt=0, le=18_000, allow_inf_nan=False)
     # 可选：由操作者逐条选择的项目约定；仓库文档里的同类文字不会自动进入这里。
     conventions: list[ConventionInput] = Field(default_factory=list, max_length=16)
     # W01：操作者确认过的只读计划版本；服务端校验摘要与输入绑定后随任务持久化。
@@ -285,7 +285,7 @@ class PlanPreviewInput(BaseModel):
     test_command: str = Field(default="", max_length=4096)
     reproduce_command: str = Field(default="", max_length=4096)
     regression_command: str = Field(default="", max_length=4096)
-    runtime_seconds: float = Field(default=1200.0, gt=0, le=3600, allow_inf_nan=False)
+    runtime_seconds: float = Field(default=18_000.0, gt=0, le=18_000, allow_inf_nan=False)
     base_plan: dict | None = Field(default=None)
     correction: str = Field(default="", max_length=4000)
 
@@ -321,7 +321,7 @@ class DeadLetterInput(BaseModel):
 
 class BudgetExtensionInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
-    seconds: float = Field(default=0.0, ge=0, le=3600)
+    seconds: float = Field(default=0.0, ge=0, le=18_000)
     tokens: int = Field(default=0, ge=0, le=DEFAULT_MAX_MODEL_TOKENS)
     cost: float = Field(default=0.0, ge=0, le=100)
     attempts: int = Field(default=0, ge=0, le=20)

@@ -103,7 +103,7 @@ def make_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--runtime-seconds", type=float, default=DEFAULT_MAX_RUNTIME_SECONDS,
-        help="任务总时间预算（1–3600 秒，默认 1200；不改阶段策略的默认比例）",
+        help="任务总时间预算（1–18000 秒，默认 18000；不改阶段策略的默认比例）",
     )
     parser.add_argument("--knowledge-base", type=Path, default=default_knowledge_path(), help="修复经验 SQLite 知识库路径")
     parser.add_argument(
@@ -400,7 +400,7 @@ def _run_repair_workflow_scoped(args, source, error_report, project_root):
             result["question"] = record.get("question") or "复现未能确认报告中的问题，请补充触发条件。"
         return result
 
-    # create_initial_state() 使用项目约定的默认预算：10 次、1200 秒、100000000 Token、0.10 元。
+    # create_initial_state() 使用项目约定的默认预算：10 次、18000 秒、100000000 Token、0.10 元。
     initial_state = create_initial_state(
         task_id=task_id,
         source=source,
@@ -568,8 +568,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     # argv 为 None 时读取真实命令行（去掉脚本名）；传入列表时解析该列表，方便测试。
     # 互斥规则、必填规则或参数格式出错时，parse_args() 会显示提示并以退出码 2 退出。
     args = parser.parse_args(argv)
-    if not 1 <= args.runtime_seconds <= 3600:
-        parser.error("--runtime-seconds 必须是 1–3600 秒")
+    if not 1 <= args.runtime_seconds <= 18_000:
+        parser.error("--runtime-seconds 必须是 1–18000 秒")
     try:
         # result：build_result(args) 调用输入校验并返回汇总字典，其中保留尚未生成产物的占位说明。
         result = build_result(args)

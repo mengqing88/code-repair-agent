@@ -570,7 +570,7 @@ onUnmounted(() => { generation++; clearTimeout(poll); closeTaskStream(); window.
           <span :class="{ active: page === 'review' }">3 执行与审核</span>
         </div>
       </div>
-      <div class="budget-line"><span>默认预算</span><span class="mono">10 次修复重试 · 1200 秒 · 100,000,000 tokens · ¥0.10（需配置价格）</span></div>
+      <div class="budget-line"><span>默认预算</span><span class="mono">10 次修复重试 · 18,000 秒 · 100,000,000 tokens · ¥0.10（需配置价格）</span></div>
       <p v-if="pending" class="preview-notice">存在尚未确认的提交。<button class="text-button" :disabled="busy" @click="recoverSubmission">查询原提交状态</button></p>
       <p v-if="error" class="error-message" role="alert">{{ error }} <button v-if="page !== 'prepared'" class="text-button" :disabled="refreshing" @click="refresh()">重新读取任务</button></p>
       <p v-if="deletionNotice" class="preview-notice" role="status">{{ deletionNotice }}</p>

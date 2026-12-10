@@ -18,7 +18,7 @@ from typing_extensions import NotRequired, TypedDict
 
 # 默认预算：新任务没有显式传入预算时，使用项目约定的限制。
 DEFAULT_MAX_REPAIR_ATTEMPTS = 10
-DEFAULT_MAX_RUNTIME_SECONDS = 1200.0
+DEFAULT_MAX_RUNTIME_SECONDS = 18_000.0
 DEFAULT_MAX_MODEL_TOKENS = 100_000_000
 DEFAULT_MAX_COST_YUAN = 0.10
 
@@ -203,7 +203,7 @@ def create_initial_state(
         task_id：由调用方分配的任务唯一标识。
         source：CLI 校验后的代码来源元数据；仓库来源须已包含固定 revision。
         error_report：原始错误报告文字，原样保存。
-        remaining_seconds：任务当前剩余的运行秒数，默认 1200 秒。
+        remaining_seconds：任务当前剩余的运行秒数，默认 18000 秒。
         remaining_tokens：任务当前剩余的模型 token 数，默认 100,000,000。
         remaining_attempts：任务当前剩余的修复尝试次数，默认 10 次。
         remaining_cost：任务当前剩余的模型费用，单位为元，默认 0.10 元。

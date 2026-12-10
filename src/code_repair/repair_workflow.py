@@ -56,7 +56,8 @@ class WorkflowContractError(RuntimeError):
 
 MAX_REACT_TOOL_CALLS = 60
 REACT_FINALIZE_TOOL_RESERVE = 12
-REACT_FINALIZE_SECONDS = 90.0
+# Keep a substantial tail for a valid candidate, patch application, tests and review.
+REACT_COMPLETION_RESERVE_SECONDS = 4_500.0
 REACT_FINALIZE_TOKENS = 12_000
 MAX_REACT_TOOL_OUTPUT_CHARS = 20_000
 
@@ -683,7 +684,8 @@ def _run_model_tool_rounds(prompt, state, definitions, execute, additional_tool_
     if stage_left is not None:
         proposal_seconds = min(proposal_seconds, stage_left)
     context = current()
-    reserve = max(REACT_FINALIZE_SECONDS, chat_request_timeout()) if context else REACT_FINALIZE_SECONDS
+    reserve = (max(REACT_COMPLETION_RESERVE_SECONDS, chat_request_timeout())
+               if context else REACT_COMPLETION_RESERVE_SECONDS)
     reserve_fraction = 1 / 3 if context else 1 / 4
     investigation_seconds = proposal_seconds - min(reserve, proposal_seconds * reserve_fraction)
     while True:
