@@ -157,15 +157,24 @@ export function buildTimeline(task: RepairTask | null,
     stages: ordered,
     status: state.status,
     elapsedSeconds: state.elapsed_seconds,
-    nextAction: nextAction(state, stages, usageIncomplete),
+    nextAction: nextAction(task, state, stages, usageIncomplete),
     errorCode: state.error_info?.code ?? null,
     usageIncomplete,
   };
 }
 
-function nextAction(state: RepairTask["state"], stages: Record<string, StageView>,
+function nextAction(task: RepairTask, state: RepairTask["state"], stages: Record<string, StageView>,
                     usageIncomplete: boolean): string {
   if (state.error_info?.outcome_unknown) {
+    const pendingCalls = task.progress?.pending_calls || [];
+    const readOnlyCrash = state.error_info.code === "worker_crashed"
+      && !task.worker_stop_unconfirmed
+      && !task.pending_external_operations?.length
+      && !task.progress?.in_flight
+      && ["baseline_reproduction", "collect_context", "retrieve_experience", "propose_patch",
+        "apply_patch", "validate_patch", "review_patch"].includes(task.progress?.next_node || "")
+      && pendingCalls.every(call => String(call.operation || "").startsWith("mcp.tool.read"));
+    if (readOnlyCrash) return "只读执行进程已中断：补充说明后从已保存阶段继续。";
     return "外部结果待核对：先到对应服务查询，再选择已完成或未执行。";
   }
   if (state.status === "budget_exceeded") {
