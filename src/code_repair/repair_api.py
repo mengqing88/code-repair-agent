@@ -36,7 +36,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, model_validator
 import hmac
 from code_repair.user_accounts import UserAccounts, SESSION_COOKIE, SESSION_SECONDS, csrf_token
 from code_repair.personal_memory import PersonalMemory, MemoryInput, memory_scope
@@ -46,6 +46,7 @@ from code_repair.task_lifecycle import transition_scope
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "testserver"}
 _LOCAL_ORIGINS = {"http://127.0.0.1:5173", "http://localhost:5173"}
+MAX_EXTERNAL_EVENT_BYTES = 2_000_000
 
 
 def _parse_authority(authority: str) -> tuple[str, int | None] | None:
@@ -261,6 +262,17 @@ class TaskInput(BaseModel):
         return result
 
 
+class ExternalEventInput(BaseModel):
+    """A provider-adapted event that carries a normal repair task request."""
+
+    model_config = ConfigDict(extra="forbid")
+    source: Literal["github"]
+    event: Literal["pull_request"]
+    action: Literal["opened", "reopened", "synchronize"]
+    repository: str = Field(min_length=1, max_length=256)
+    task: TaskInput
+
+
 class ReviewInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     decision: Literal["accepted", "rejected"]
@@ -384,6 +396,16 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat()
 
 
+def verify_external_event_signature(raw_body: bytes, signature: str) -> None:
+    """Verify the provider signature before parsing or creating a task."""
+    secret = os.environ.get("REPAIR_WEBHOOK_SECRET", "").encode("utf-8")
+    if not secret:
+        raise HTTPException(503, "Webhook 尚未配置签名密钥")
+    expected = "sha256=" + hmac.new(secret, raw_body, hashlib.sha256).hexdigest()
+    if not signature or not hmac.compare_digest(signature.strip(), expected):
+        raise HTTPException(401, "Webhook 签名无效")
+
+
 _SAME_RUN = object()
 
 
@@ -400,6 +422,10 @@ class TaskStore(ProgressStore):
                 f"WHERE {DISPATCH_READY}"
             )
             db.execute("CREATE TABLE IF NOT EXISTS requests (key TEXT PRIMARY KEY, params_hash TEXT NOT NULL, task_id TEXT NOT NULL)")
+            db.execute("""CREATE TABLE IF NOT EXISTS external_events (
+                event_key TEXT PRIMARY KEY, source TEXT NOT NULL, event_name TEXT NOT NULL,
+                action TEXT NOT NULL, repository TEXT NOT NULL, payload_hash TEXT NOT NULL,
+                task_id TEXT NOT NULL, received_at TEXT NOT NULL)""")
             db.execute("CREATE TABLE IF NOT EXISTS deleted_tasks (id TEXT PRIMARY KEY, user_id TEXT NOT NULL)")
             db.execute("""CREATE TABLE IF NOT EXISTS repair_reviews (
                 task_id TEXT PRIMARY KEY, decision TEXT NOT NULL, reason TEXT NOT NULL,
@@ -688,7 +714,7 @@ class TaskStore(ProgressStore):
             self._write(db, task, expected_run=None)
             return task, run_id
 
-    def create_once(self, task, key, parameters, user_id=None):
+    def create_once(self, task, key, parameters, user_id=None, external_event=None):
         from code_repair.account_quota import configured_quota, decide
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -706,6 +732,24 @@ class TaskStore(ProgressStore):
             self._write(db, task)
             if user_id:
                 db.execute("INSERT INTO task_owners VALUES (?,?)", (task["state"]["task_id"], user_id))
+            if external_event is not None:
+                db.execute(
+                    "INSERT INTO external_events VALUES (?,?,?,?,?,?,?,?)",
+                    (*external_event, task["state"]["task_id"], timestamp()),
+                )
+
+    def external_event(self, event_key, payload_hash):
+        """Return the task for a previously accepted event, or validate a replay."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT payload_hash,task_id FROM external_events WHERE event_key=?",
+                (event_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        if row[0] != payload_hash:
+            raise HTTPException(409, "外部事件 ID 已用于不同内容")
+        return self.get(row[1])
 
     def record_worker(self, task_id, process, token):
         identity = process_identity(process.pid)
@@ -1263,7 +1307,7 @@ class RepairRunner:
             self.accounts.limit("task_create", source_address, account=user_id or "anonymous")
             return self._create(request, key, request_input, user_id)
 
-    def _create(self, request, key, request_input, user_id=None):
+    def _create(self, request, key, request_input, user_id=None, external_event=None):
         task_id = uuid4().hex
         directory = self.store.root / "tasks" / task_id
         input_dir = directory / "input"
@@ -1363,9 +1407,13 @@ class RepairRunner:
                 request.confirmed_plan, task_id=task_id, manifest_sha256=manifest_hash,
                 confirmed_at=task["created_at"])
         try:
-            self.store.create_once(task, key, request_input, user_id)
+            self.store.create_once(task, key, request_input, user_id, external_event=external_event)
         except sqlite3.IntegrityError:
             try:
+                if external_event is not None:
+                    existing_event = self.store.external_event(external_event[0], external_event[5])
+                    if existing_event is not None:
+                        return existing_event
                 existing = self.store.request_task(key, request_input, user_id)
             finally:
                 shutil.rmtree(directory, ignore_errors=True)
@@ -1375,9 +1423,41 @@ class RepairRunner:
         from code_repair.runtime_config import configuration_scope
         with configuration_scope(manifest):
             trace("task.create", "completed", key=key, task_id=task_id, path=directory / "trace.jsonl",
-                  details={"manifest_hash": manifest_hash})
+                  details={"manifest_hash": manifest_hash,
+                           **({"external_event": {"source": external_event[1],
+                                                   "event": external_event[2],
+                                                   "action": external_event[3],
+                                                   "repository": external_event[4],
+                                                   "payload_hash": external_event[5]}}
+                              if external_event is not None else {})})
         self.submit(task_id, False)
         return self.store.get(task_id)
+
+    def create_external_event(self, event, delivery_id, payload_hash):
+        """Persist a signed provider event and enqueue its normalized task once."""
+        account_id = os.environ.get("REPAIR_WEBHOOK_USER_ID", "").strip() or self.accounts.legacy_owner()
+        if not account_id or not self.accounts.exists(account_id):
+            raise HTTPException(503, "Webhook 尚未配置有效的任务归属账号")
+        event_key = f"{event.source}:{delivery_id}"
+        existing = self.store.external_event(event_key, payload_hash)
+        if existing is not None:
+            return existing, event_key, True
+        parameters = event.task.persisted_input()
+        try:
+            task = self._create(
+                event.task,
+                event_key,
+                parameters,
+                account_id,
+                external_event=(event_key, event.source, event.event, event.action,
+                                 event.repository, payload_hash),
+            )
+        except sqlite3.IntegrityError:
+            task = self.store.external_event(event_key, payload_hash)
+            if task is None:
+                raise
+            return task, event_key, True
+        return task, event_key, False
 
     def submit(self, task_id, reviewing):
         with self.submit_lock:
@@ -2462,7 +2542,10 @@ def create_app(data_root: Path | None = None):
                 origin = request.headers.get("origin")
                 if origin and not _allowed_request_origin(origin, host, public_origins):
                     raise Fault("origin_denied", "请求来源不受支持", category="permission")
-                public = request.url.path in ("/api/health", "/api/ready", "/api/auth/register", "/api/auth/login")
+                public = request.url.path in (
+                    "/api/health", "/api/ready", "/api/auth/register", "/api/auth/login",
+                    "/api/integrations/github/webhook",
+                )
                 if request.url.path.startswith("/api/") and not public:
                     token = request.cookies.get(SESSION_COOKIE)
                     user = runner.accounts.session(token)
@@ -2689,6 +2772,43 @@ def create_app(data_root: Path | None = None):
     def create(request: TaskInput, http_request: Request):
         return runner.create(request, http_request.headers.get("Idempotency-Key"),
                              http_request.state.user["id"], request_address(http_request))
+
+    @app.post("/api/integrations/github/webhook", status_code=202)
+    async def github_webhook(request: Request):
+        """Accept one signed, normalized GitHub PR event and queue it once."""
+        try:
+            declared = int(request.headers.get("content-length", "0"))
+        except ValueError:
+            raise HTTPException(400, "Webhook 请求大小声明无效") from None
+        if declared < 0 or declared > MAX_EXTERNAL_EVENT_BYTES:
+            raise HTTPException(413, "Webhook 请求不能超过 2 MB")
+        raw = await request.body()
+        if len(raw) > MAX_EXTERNAL_EVENT_BYTES:
+            raise HTTPException(413, "Webhook 请求不能超过 2 MB")
+        signature = request.headers.get("X-Hub-Signature-256") or request.headers.get("X-Webhook-Signature", "")
+        verify_external_event_signature(raw, signature)
+        delivery_id = request.headers.get("X-GitHub-Delivery") or request.headers.get("X-Webhook-Delivery", "")
+        event_name = request.headers.get("X-GitHub-Event") or request.headers.get("X-Webhook-Event", "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", delivery_id):
+            raise HTTPException(400, "Webhook 缺少有效的 delivery ID")
+        if event_name != "pull_request":
+            return JSONResponse(status_code=202, content={"accepted": False, "reason": "event_filtered"})
+        try:
+            event = TypeAdapter(ExternalEventInput).validate_json(raw)
+        except Exception as error:
+            raise HTTPException(422, "Webhook 任务投影无效") from error
+        payload_hash = hashlib.sha256(raw).hexdigest()
+        task, event_key, duplicate = runner.create_external_event(event, delivery_id, payload_hash)
+        task_id = task["state"]["task_id"]
+        return {
+            "accepted": True,
+            "duplicate": duplicate,
+            "event_key": event_key,
+            "task_id": task_id,
+            "status_url": f"/api/tasks/{task_id}",
+            "stream_url": f"/api/tasks/{task_id}/stream",
+            "errors_url": f"/api/tasks/{task_id}/errors",
+        }
 
     @app.get("/api/tasks")
     def list_tasks(request: Request, status: str | None = None, repository: str | None = None,

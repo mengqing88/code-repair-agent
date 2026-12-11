@@ -44,6 +44,12 @@ macOS 或 Linux 将上述 `npm.cmd` 换成 `npm`。仅处理可信的本地代�
 2. 填写问题、触发条件和预期行为。可提供固定的复现命令和测试范围。
 3. 查看复现、补丁 diff 和测试证据。任务到达待审核状态后，可接受或拒绝候选。通过测试的候选须经实际审核后才能进入成功经验库。任务历史区可删除已停止且没有待核对操作的任务，运行中的任务需先停止并完成结果核对。
 
+## 外部事件异步入口
+
+GitHub PR 的外部事件可投递到 `POST /api/integrations/github/webhook`。入口接收已经转换成项目 `TaskInput` 的事件投影，暂不从原始 PR JSON 自动猜测代码路径、测试命令或补丁范围。请求必须使用 `REPAIR_WEBHOOK_SECRET` 生成 `X-Hub-Signature-256: sha256=...`，并带 `X-GitHub-Delivery` 与 `X-GitHub-Event: pull_request`。只处理 `opened`、`reopened` 和 `synchronize`，其他事件返回 `event_filtered`。
+
+设置 `REPAIR_WEBHOOK_USER_ID` 将任务归属到指定账号。相同的 GitHub delivery ID 和内容只创建一次任务，换内容重用同一 ID 会返回冲突。入口返回任务状态、SSE 流和错误证据地址；任务由现有持久队列异步执行。失败不会删除任务，错误会继续写入任务的 `errors.jsonl`，Trace 会保存事件来源和负载哈希。外部调用方应使用已认证的任务查询或流式接口读取结果。
+
 新任务默认总时限为 18,000 秒（5 小时）。API 的 `runtime_seconds` 和 CLI 的 `--runtime-seconds` 可设置为 1–18,000 秒；已有任务保留创建时的预算。
 
 补丁代理使用白名单中的只读工具获取证据。外部 MCP 写工具需要逐项审批，补丁应用与测试由固定流程执行。工作流按状态规则推进，模型可以在补丁生成阶段判断是否还需取证。任务 Trace 提供 `event_type` 和 `event_schema_version`，用于区分路由、调用、验证和恢复事件。
