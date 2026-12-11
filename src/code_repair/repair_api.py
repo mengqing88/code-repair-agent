@@ -1644,12 +1644,31 @@ class RepairRunner:
                         )
                         for call in pending_calls
                     )
+                    safe_read_only_unknown = (
+                        status == "needs_input"
+                        and task.get("execution") == "idle"
+                        and not task.get("worker_stop_unconfirmed")
+                        and not progress.get("run_id")
+                        and not progress.get("in_flight")
+                        and not progress.get("interrupted")
+                        and not progress.get("clock")
+                        and not task.get("redelivery_restore")
+                        and (state.get("error_info") or {}).get("code") in {"worker_crashed", "usage_unknown"}
+                        and bool(pending_calls)
+                        and all(
+                            isinstance(call, dict)
+                            and str(call.get("operation", "")).startswith("mcp.tool.read")
+                            and call.get("status") in {"pending", "unknown"}
+                            for call in pending_calls
+                        )
+                    )
                     if (progress.get("run_id") or progress.get("in_flight")
-                            or (pending_calls and not pending_usage_only)
+                            or (pending_calls and not pending_usage_only and not safe_read_only_unknown)
                             or progress.get("interrupted") or progress.get("clock")
                             or task.get("redelivery_restore")
                             or (progress.get("recovery") or {}).get("status") in {"working", "rollback_pending"}
-                            or (state.get("error_info") or {}).get("outcome_unknown")):
+                            or ((state.get("error_info") or {}).get("outcome_unknown")
+                                and not safe_read_only_unknown)):
                         raise HTTPException(409, "任务有在途执行或结果待核对，完成核对后才能删除")
                     if db.execute(
                         "SELECT 1 FROM recovery_jobs WHERE task_id=? AND phase IN "
