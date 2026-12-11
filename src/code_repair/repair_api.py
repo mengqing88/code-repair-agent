@@ -1275,7 +1275,7 @@ class RepairRunner:
             raise Fault("permission_denied", "任务长期记忆路径与用户归属不一致", category="permission")
         return knowledge
 
-    def create(self, request: TaskInput, key: str | None = None, user_id=None, source_address="local"):
+    def create(self, request: TaskInput, key: str | None = None, user_id=None, source_address="local", external_event=None):
         if self.deployment_mode == "untrusted":
             if (request.source_type != "pasted_code" and request.file_content is None
                     and request.project_files is None and request.archive_base64 is None):
@@ -1305,7 +1305,7 @@ class RepairRunner:
                 # 幂等重放不是新提交，不占用限流额度。
                 return existing
             self.accounts.limit("task_create", source_address, account=user_id or "anonymous")
-            return self._create(request, key, request_input, user_id)
+            return self._create(request, key, request_input, user_id, external_event=external_event)
 
     def _create(self, request, key, request_input, user_id=None, external_event=None):
         task_id = uuid4().hex
@@ -1438,17 +1438,16 @@ class RepairRunner:
         account_id = os.environ.get("REPAIR_WEBHOOK_USER_ID", "").strip() or self.accounts.legacy_owner()
         if not account_id or not self.accounts.exists(account_id):
             raise HTTPException(503, "Webhook 尚未配置有效的任务归属账号")
-        event_key = f"{event.source}:{delivery_id}"
+        event_key = f"{event.source}_{delivery_id}"
         existing = self.store.external_event(event_key, payload_hash)
         if existing is not None:
             return existing, event_key, True
-        parameters = event.task.persisted_input()
         try:
-            task = self._create(
+            task = self.create(
                 event.task,
-                event_key,
-                parameters,
-                account_id,
+                key=event_key,
+                user_id=account_id,
+                source_address="webhook",
                 external_event=(event_key, event.source, event.event, event.action,
                                  event.repository, payload_hash),
             )
