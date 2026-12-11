@@ -46,6 +46,8 @@ macOS 或 Linux 将上述 `npm.cmd` 换成 `npm`。仅处理可信的本地代�
 
 新任务默认总时限为 18,000 秒（5 小时）。API 的 `runtime_seconds` 和 CLI 的 `--runtime-seconds` 可设置为 1–18,000 秒；已有任务保留创建时的预算。
 
+补丁代理使用白名单中的只读工具获取证据。外部 MCP 写工具需要逐项审批，补丁应用与测试由固定流程执行。工作流按状态规则推进，模型可以在补丁生成阶段判断是否还需取证。任务 Trace 提供 `event_type` 和 `event_schema_version`，用于区分路由、调用、验证和恢复事件。
+
 CLI 参数可通过以下命令查看：
 
 ```powershell

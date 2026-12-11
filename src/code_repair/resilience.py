@@ -19,7 +19,7 @@ import time
 from typing import Callable
 from uuid import uuid4
 from code_repair.diagnostics import diagnostic_scope, record_error, process_evidence
-from code_repair.trace_store import append_trace, safe_trace_data, trace_context, trace_scope
+from code_repair.trace_store import append_trace, safe_trace_data, trace_context, trace_event_type, trace_scope
 from code_repair.runtime_config import active_manifest
 
 
@@ -346,7 +346,8 @@ def trace(operation, event, *, parameters=None, call_id=None, attempt=0, elapsed
     record = {"timestamp": datetime.now(timezone.utc).isoformat(), "task_id": task_id or (ctx.task_id if ctx else "local"),
               "event_id": uuid4().hex, "run_id": run_id or (ctx.run_id if ctx else None),
               "call_id": identifier, "parent_call_id": span.get("parent_call_id") if identifier == span.get("call_id") else span.get("call_id"),
-              "operation": operation, "version": version,
+              "operation": operation, "version": version, "event_schema_version": 1,
+              "event_type": trace_event_type(operation, event, has_error=bool(info), tool_name=span.get("tool_name")),
               "event": event, "attempt": attempt, "elapsed_ms": round(elapsed * 1000, 2) if elapsed is not None else None,
               "parameter_digest": digest(parameters) if parameters is not None else None,
               "idempotency_digest": digest(key) if key else None, "decision": decision,

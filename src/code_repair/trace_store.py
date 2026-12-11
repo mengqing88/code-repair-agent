@@ -13,6 +13,31 @@ from code_repair.diagnostics import redact, sensitive_name
 _span = ContextVar("repair_trace_span", default={})
 
 
+def trace_event_type(operation, event, *, has_error=False, tool_name=None):
+    namespace = operation.split(".", 1)[0]
+    if operation == tool_name or namespace in {"mcp", "tools"} or operation == "model.tool":
+        family = "tool"
+    elif operation.endswith(".route"):
+        family = "routing"
+    elif namespace in {"model", "embedding", "react", "source"}:
+        family = "model"
+    elif namespace in {"checkpoint", "recovery", "dead_letter", "worker"}:
+        family = "recovery"
+    elif namespace in {"tests", "validation", "review", "sandbox", "reproduction", "patch", "effect"}:
+        family = "verification"
+    else:
+        family = "task"
+    phase = {
+        "started": "started", "succeeded": "completed", "completed": "completed",
+        "finished": "completed", "committed": "completed", "recorded": "completed",
+        "failed": "failed", "retry": "retry", "selected": "decision", "authorized": "decision",
+        "schema_rejected": "rejected", "degraded": "degraded", "fallback": "degraded",
+    }.get(event, "observed")
+    if has_error and phase == "completed":
+        phase = "failed"
+    return f"{family}.{phase}"
+
+
 def trace_context():
     return _span.get()
 

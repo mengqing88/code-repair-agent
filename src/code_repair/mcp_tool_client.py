@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import jsonschema
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -179,6 +179,13 @@ class MCPToolBinding:
     tool_name: str
     input_schema: dict[str, Any]
     policy: MCPToolPolicy
+    output_schema: dict[str, Any] | None = None
+
+    def approval_contract(self, server):
+        contract = {"server": server, "schema": self.input_schema, "policy": self.policy.model_dump()}
+        if self.output_schema is not None:
+            contract["output_schema"] = self.output_schema
+        return contract
 
 
 class MCPToolClient:
@@ -491,6 +498,7 @@ class MCPToolClient:
             if tool is None:
                 continue
             input_schema = tool.inputSchema
+            output_schema = getattr(tool, "outputSchema", None)
             if not isinstance(input_schema, dict):
                 self.warnings.append(f"MCP 工具 {server.name}.{tool_name} 的参数 Schema 无效，已跳过")
                 continue
@@ -499,6 +507,14 @@ class MCPToolClient:
             except jsonschema.SchemaError:
                 self.warnings.append(f"MCP 工具 {server.name}.{tool_name} 的参数 Schema 无效，已跳过")
                 continue
+            if output_schema is not None:
+                try:
+                    if not isinstance(output_schema, dict):
+                        raise jsonschema.SchemaError("output schema must be an object")
+                    jsonschema.Draft202012Validator.check_schema(output_schema)
+                except jsonschema.SchemaError:
+                    self.warnings.append(f"MCP 工具 {server.name}.{tool_name} 的输出 Schema 无效，已跳过")
+                    continue
             policy = server.tool_policies.get(tool_name)
             if policy is None:
                 self.warnings.append(f"MCP 工具 {server.name}.{tool_name} 缺少 tool_policies 声明，已跳过")
@@ -543,7 +559,7 @@ class MCPToolClient:
                 raise MCPConfigurationError("MCP 工具名转换后发生冲突")
             exposed_names.add(model_name)
             description = (tool.description or tool.title or f"调用 MCP 服务 {server.name} 的工具 {tool_name}").strip()
-            self._bindings[model_name] = MCPToolBinding(server.name, tool_name, input_schema, policy)
+            self._bindings[model_name] = MCPToolBinding(server.name, tool_name, input_schema, policy, output_schema)
             access = "只读" if policy.access == "read_only" else "外部写操作，仅在任务明确要求时调用"
             group = f"（互斥组：{policy.conflict_group}，一轮只选一个）" if policy.conflict_group else ""
             from code_repair.input_protection import protect_input
@@ -594,6 +610,10 @@ class MCPToolClient:
             return self._call_external_write(name, binding, argument_data, timeout)
         return self._invoke_tool(binding, argument_data, timeout)
 
+    def output_schema_digest(self, name):
+        binding = self._bindings.get(name)
+        return digest(binding.output_schema) if binding and binding.output_schema is not None else None
+
     def policy_context(self, name, tool_path=""):
         """构造统一裁决所需的固化上下文，全部来自服务端已知事实。"""
         from code_repair.tool_policy import build_context
@@ -619,7 +639,7 @@ class MCPToolClient:
         authorizations = ToolAuthorizations(self.operation_store)
         record = authorizations.status_for(
             self.task_id, self.principal, name, arguments,
-            {"server": server, "schema": binding.input_schema, "policy": binding.policy.model_dump()})
+            binding.approval_contract(server))
         return authorization_status(record, now=time.time())
 
     def preflight(self, name, arguments, *, tool_path="", role=None, authorization=None):
@@ -684,7 +704,7 @@ class MCPToolClient:
                        if server.name == binding.server_name), {})
         from code_repair.input_protection import protect_input
         key = authorizations.request(self.task_id, self.principal, name, arguments,
-            {"server": server, "schema": binding.input_schema, "policy": binding.policy.model_dump()},
+            binding.approval_contract(server),
             protect_input({"server": binding.server_name, "tool": binding.tool_name, "resource": resource,
              "endpoint": server.get("url") or {"command": server.get("command"), "args": server.get("args", [])}},
              settings=self._input_settings))
@@ -748,8 +768,7 @@ class MCPToolClient:
                                     details={"verified_by": binding.policy.status_query.tool,
                                              "status": status_value}) from None
                             authorizations.request(self.task_id, self.principal, name, arguments,
-                                {"server": server, "schema": binding.input_schema,
-                                 "policy": binding.policy.model_dump()},
+                                binding.approval_contract(server),
                                 protect_input({"server": binding.server_name, "tool": binding.tool_name,
                                     "resource": resource, "endpoint": server.get("url") or
                                     {"command": server.get("command"), "args": server.get("args", [])}},
@@ -890,10 +909,26 @@ class MCPToolClient:
                         retryable=False, outcome_unknown=unknown,
                         next_action="外部写操作必须先核对服务端状态") from error
         payload = result.model_dump(mode="json", by_alias=True, exclude_none=True)
-        if binding.policy.access == "external_write" and payload.get("isError"):
-            raise Fault("mcp_write_result_unknown", "MCP 写工具返回错误，不能确认是否已产生外部副作用",
-                        category="unknown", outcome_unknown=True,
-                        next_action="核对外部服务状态后再决定下一步")
+        write = binding.policy.access == "external_write"
+        if payload.get("isError"):
+            if write:
+                raise Fault("mcp_write_result_unknown", "MCP 写工具返回错误，不能确认是否已产生外部副作用",
+                            category="unknown", outcome_unknown=True,
+                            next_action="核对外部服务状态后再决定下一步")
+            raise Fault("mcp_read_result_error", "MCP 只读工具返回执行错误", category="execution")
+        if binding.output_schema is not None:
+            from referencing import Registry
+            from referencing.exceptions import Unresolvable
+
+            validator = jsonschema.Draft202012Validator(binding.output_schema, registry=Registry())
+            try:
+                if "structuredContent" not in payload:
+                    raise jsonschema.ValidationError("missing structuredContent")
+                validator.validate(payload["structuredContent"])
+            except (jsonschema.ValidationError, Unresolvable):
+                raise Fault("mcp_output_schema_invalid", "MCP 回执未通过输出 Schema 校验",
+                            category="unknown" if write else "protocol", outcome_unknown=write,
+                            next_action="核对外部操作状态" if write else "检查 MCP 工具输出契约") from None
         from code_repair.input_protection import protect_input
         safe_payload = _sanitize(protect_input(payload, settings=self._input_settings))
         encoded = json.dumps(safe_payload, ensure_ascii=False, default=str)
@@ -913,6 +948,12 @@ class MCPToolClient:
                                     "identity_mode": server.identity_mode if server else "service_account",
                                     **(delivery_metadata() or {})}}
 
+        if binding.output_schema is not None:
+            # Validate against the frozen binding after receiving the typed MCP reply.
+            params = types.CallToolRequestParams(name=binding.tool_name, arguments=arguments,
+                                                 _meta=types.RequestParams.Meta(**metadata))
+            return await session.send_request(types.ClientRequest(types.CallToolRequest(params=params)),
+                                              types.CallToolResult, request_read_timeout_seconds=timedelta(seconds=timeout))
         return await session.call_tool(
             binding.tool_name,
             arguments=arguments,

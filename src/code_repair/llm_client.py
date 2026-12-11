@@ -485,9 +485,15 @@ def _service_fault(error, label):
         status = error.status_code
         retryable = status in (429, 500, 502, 503, 504)
         category = "transient" if retryable else "permission" if status in (401, 403) else "validation" if status in (400, 422) else "business"
+        action = {
+            401: "检查服务凭据是否有效",
+            402: "检查服务账号余额和模型计费权限",
+            403: "检查服务账号对该模型的权限",
+            429: "等待限流窗口结束后重试",
+        }.get(status, "等待服务恢复后重试" if retryable else "检查配置、权限或请求参数")
         return Fault(f"upstream_http_{status}", f"{label}服务返回 HTTP {status}", category=category,
                      retryable=retryable, retry_after=retry_after_seconds(error.response.headers),
-                     next_action="等待服务恢复后重试" if retryable else "检查配置、权限或请求参数")
+                     next_action=action)
     return Fault("upstream_protocol", f"{label}服务调用失败", category="protocol")
 
 

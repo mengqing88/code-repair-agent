@@ -253,6 +253,26 @@ FIXED_NODE_TOOLS = frozenset({"apply_patch", "run_tests"})
 MODEL_TOOL_ALLOWLIST = frozenset(TOOL_ARGUMENTS)
 
 
+class ToolObservation(Contract):
+    schema_version: Literal[1] = 1
+    tool: str
+    access: Literal["read_only", "external_write", "fixed_node", "unavailable"]
+    status: Literal["succeeded", "failed", "rejected"]
+    executed: bool | None
+    data: object = None
+    error: dict | None = None
+    progress_warning: dict | None = None
+    truncated: bool = False
+
+
+def tool_access(name, offered, external_write=None):
+    if name in FIXED_NODE_TOOLS:
+        return "fixed_node"
+    if name not in offered:
+        return "unavailable"
+    return "external_write" if external_write and external_write(name) else "read_only"
+
+
 def validate_tool_arguments(name, arguments, additional_names=()):
     """Validate one decoded tool call and return normalized arguments or safe field errors."""
     if name in FIXED_NODE_TOOLS:

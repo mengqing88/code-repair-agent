@@ -39,7 +39,8 @@ from code_repair.defect_regression import generate_regression_test, reproduction
 from code_repair.docker_executor import BindMount, get_execution_backend, run_execution
 from code_repair.language_support import command_with_targets, split_command
 from code_repair.llm_client import embed_text
-from code_repair.model_contracts import TOOL_ARGUMENTS, MODEL_TOOL_ALLOWLIST, FIXED_NODE_TOOLS, validate_tool_arguments
+from code_repair.model_contracts import (TOOL_ARGUMENTS, MODEL_TOOL_ALLOWLIST, FIXED_NODE_TOOLS,
+                                         tool_access, validate_tool_arguments)
 from code_repair.mcp_tool_client import MCPToolClient
 from code_repair.resilience import Fault, cleanup_scope, trace, run_process, error_info, traced_call
 from code_repair.reproduction import execute_reproduction, fenced
@@ -49,8 +50,8 @@ from code_repair.input_protection import protected_file, protect_input, sensitiv
 
 class RepairToolError(Fault):
     """工具输入、权限范围或外部程序执行失败时抛出的错误。"""
-    def __init__(self, message):
-        super().__init__("tool_rejected", message, category="business", next_action="检查路径、权限及业务条件，修正后重新规划")
+    def __init__(self, message, *, category="business"):
+        super().__init__("tool_rejected", message, category=category, next_action="检查路径、权限及业务条件，修正后重新规划")
 
 
 class PatchFormatError(RepairToolError):
@@ -389,7 +390,7 @@ def _workspace_path(workspace_root: Path, relative_path: str, *, must_exist: boo
     except ValueError:
         raise RepairToolError("工具路径不能超出工作区") from None
     if protected_file(root / Path(*candidate_parts), root):
-        raise RepairToolError("敏感文件或受保护路径不可由模型访问")
+        raise RepairToolError("敏感文件或受保护路径不可由模型访问", category="permission")
     if must_exist and not candidate.exists():
         raise RepairToolError(f"路径不存在：{relative_path}")
     return candidate
@@ -1348,6 +1349,10 @@ class RepairToolbox:
                  if definition["name"] in self.permitted_model_tools and definition["name"] in MODEL_TOOL_ALLOWLIST]
         assert self.mcp_client is not None
         definitions = local + self.mcp_client.start()
+        contracts = []
+        for definition in definitions:
+            output_digest = self.mcp_client.output_schema_digest(definition["name"])
+            contracts.append({**definition, "output_schema_sha256": output_digest} if output_digest else definition)
         from code_repair.runtime_config import active_manifest
         if active_manifest() is not None:
             from code_repair.execution_manifest import write_once
@@ -1360,7 +1365,7 @@ class RepairToolbox:
                     valid = isinstance(frozen, list) and len(expected) == len(frozen)
                 except (OSError, ValueError, TypeError, KeyError):
                     valid, expected = False, {}
-                live = {item["name"]: item for item in definitions}
+                live = {item["name"]: item for item in contracts}
                 missing = expected.keys() - live.keys()
                 added = live.keys() - expected.keys()
                 if (not valid or len(live) != len(definitions)
@@ -1373,14 +1378,20 @@ class RepairToolbox:
                                 next_action="检查 MCP 工具契约或使用当前环境重新创建任务")
                 if added:
                     self.mcp_client.exclude_tools(added)
-                definitions = [live[name] for name in expected if name in live]
+                wire = {item["name"]: item for item in definitions}
+                definitions = [wire[name] for name in expected if name in live]
+                contracts = [live[name] for name in expected if name in live]
                 if missing or added:
                     trace("tools.contract", "degraded", decision="use_available_frozen_tools",
                           details={"unavailable": sorted(missing), "excluded_unfrozen": sorted(added)})
             else:
-                write_once(contract, definitions)
-            trace("tools.contract", "verified", result=definitions,
-                  details={"sha256": digest(definitions), "artifact": contract.name})
+                write_once(contract, contracts)
+            groups = {"read_only": [], "external_write": [], "fixed_node": sorted(FIXED_NODE_TOOLS)}
+            names = {item["name"] for item in definitions}
+            for name in sorted(names):
+                groups[tool_access(name, names, self.mcp_client.is_external_write)].append(name)
+            trace("tools.contract", "verified", result=contracts,
+                  details={"sha256": digest(contracts), "artifact": contract.name, "access_groups": groups})
         return definitions
 
     def close_mcp_client(self) -> None:
@@ -1990,13 +2001,21 @@ class RepairToolbox:
                 receipts = self.mcp_client.dispatch_outbox(self.validate_model_tool)
                 if receipts:
                     used_mcp_tool = True
-                small_sources = self._small_python_source_evidence() if not state["code_evidence"] else []
-                evidence = state["code_evidence"] or small_sources
-                direct = bool(small_sources and not self.mcp_client.tool_names
-                              and structured_output_mode(load_settings()) == "final_only")
+                has_mcp_tools = bool(self.mcp_client.tool_names)
+                supports_direct = not has_mcp_tools and structured_output_mode(load_settings()) == "final_only"
+                small_sources = self._small_python_source_evidence() if supports_direct or not state["code_evidence"] else []
+                direct = bool(supports_direct and small_sources)
+                evidence = small_sources if direct else state["code_evidence"] or small_sources
                 if direct:
                     trace("patch.proposal", "direct", decision="bounded_repository_evidence",
                           details={"source_files": len(small_sources)})
+                    route_reason = "bounded_repository_evidence"
+                elif has_mcp_tools:
+                    route_reason = "discovered_mcp_tools"
+                else:
+                    route_reason = "model_assesses_evidence"
+                trace("patch.route", "selected", decision="final_only" if direct else "allow_model_tool_selection",
+                      details={"source": "rules", "reason": route_reason})
                 context = current()
                 review = context.stage_policy.stage(STAGE_REVIEW) if context and context.stage_policy else None
                 reserve = review.reserved_seconds if review else 0.0
