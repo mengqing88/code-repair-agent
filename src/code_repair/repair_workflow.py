@@ -847,6 +847,8 @@ def _run_model_tool_rounds(prompt, state, definitions, execute, additional_tool_
             try:
                 arguments = parse_object(tool.arguments)
                 if tool.name in FIXED_NODE_TOOLS:
+                    if tool_validator:
+                        tool_validator(tool.name, arguments)
                     _, issues[index] = validate_tool_arguments(tool.name, arguments)
                 elif tool.name not in offered:
                     issues[index] = {"code": "tool_not_offered", "category": "permission",
@@ -1182,6 +1184,9 @@ def apply_patch_node(state: RepairState, services: RepairServices) -> dict[str, 
     except Exception as error:  # noqa: BLE001 - 工作流需要把服务失败写入状态。
         update = _record_elapsed(state, workflow_clock() - started)
         update["error_info"] = error_info(error)
+        if update["error_info"]["code"] == "patch_preimage_changed":
+            update.update(status="failed", last_error=update["error_info"]["message"])
+            return update
         if update["error_info"]["outcome_unknown"]:
             update.update(status="needs_input", last_error=update["error_info"]["message"])
             return update

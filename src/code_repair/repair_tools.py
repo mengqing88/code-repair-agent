@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from copy import deepcopy
 # dataclass：保存工具箱配置；PurePosixPath：按 Git 的斜杠路径解析补丁文件名。
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -29,7 +30,6 @@ import re
 from typing import Any, Callable, Mapping, Sequence
 
 from dotenv import dotenv_values
-from pydantic import ValidationError
 
 from code_repair.knowledge_base import (
     KnowledgeBaseError, _case_search_text, _normalize_retrieval_filters,
@@ -42,7 +42,7 @@ from code_repair.llm_client import embed_text
 from code_repair.model_contracts import (TOOL_ARGUMENTS, MODEL_TOOL_ALLOWLIST, FIXED_NODE_TOOLS,
                                          tool_access, validate_tool_arguments)
 from code_repair.mcp_tool_client import MCPToolClient
-from code_repair.resilience import Fault, cleanup_scope, trace, run_process, error_info, traced_call
+from code_repair.resilience import Fault, cleanup_scope, digest, trace, run_process, error_info, traced_call
 from code_repair.reproduction import execute_reproduction, fenced
 from code_repair.repair_state import RepairState
 from code_repair.input_protection import protected_file, protect_input, sensitive_path
@@ -1017,6 +1017,7 @@ def apply_patch(
     allowed_paths: Sequence[str],
     protected_test_targets: Sequence[str] = (),
     protected_test_files: Sequence[str] = (),
+    baseline_manifest: Mapping[str, object] | None = None,
     max_output_chars: int = 20_000,
 ) -> dict[str, object]:
     """检查范围后用 git apply --check 和 git apply 应用 unified diff。"""
@@ -1047,6 +1048,8 @@ def apply_patch(
     check = run_process(
         [*command, "--check", "-"], cwd=root, input=patch_bytes, capture_output=True, check=False, timeout=30,
     )
+    if baseline_manifest is not None:
+        _verify_patch_preimage(root, actual_paths, baseline_manifest)
     if check.returncode != 0:
         detail, truncated = _limited_text((check.stderr or check.stdout).decode("utf-8", errors="replace"), max_output_chars)
         raise _git_patch_error("补丁检查失败", detail, truncated=truncated, workspace_root=root)
@@ -1058,6 +1061,35 @@ def apply_patch(
         raise _git_patch_error("补丁应用失败", detail, truncated=truncated, workspace_root=root)
     output, truncated = _limited_text(applied.stdout.decode("utf-8", errors="replace"), max_output_chars)
     return {"paths": sorted(touched), "return_code": applied.returncode, "output": output, "truncated": truncated}
+
+
+def _verify_patch_preimage(root: Path, paths: set[str], baseline_manifest: Mapping[str, object]):
+    from code_repair.recovery_store import assert_plain_path
+
+    changed = []
+    for relative in sorted(paths):
+        target = _workspace_path(root, relative, must_exist=False)
+        assert_plain_path(root / relative)
+        canonical = target.relative_to(root).as_posix()
+        expected = baseline_manifest.get(canonical)
+        try:
+            mode = target.stat().st_mode
+            if stat.S_ISREG(mode):
+                with target.open("rb") as stream:
+                    actual = {"hash": hashlib.file_digest(stream, "sha256").hexdigest(), "mode": mode & 0o777}
+            else:
+                actual = {"non_file": True}
+        except FileNotFoundError:
+            actual = None
+        if actual != expected:
+            changed.append(relative)
+    if changed:
+        fault = Fault("patch_preimage_changed", "候选补丁涉及的文件与冻结基线不一致，已阻止写入",
+                      category="conflict", details={"paths": changed},
+                      next_action="核对工作区文件变化，再根据当前源码创建修复任务")
+        trace("patch.preimage", "failed", fault=fault, details={"paths": changed})
+        raise fault
+    trace("patch.preimage", "verified", details={"files": len(paths)})
 
 
 def collect_test_files(
@@ -1329,6 +1361,7 @@ class RepairToolbox:
     mcp_client: MCPToolClient | None = field(default=None, repr=False)
     protected_test_hashes: dict[str, str] = field(default_factory=dict, init=False, repr=False)
     _regression_case: dict[str, object] | None = field(default=None, init=False, repr=False)
+    _last_validation: tuple[str, str, dict] | None = field(default=None, init=False, repr=False)
     _definitions: tuple[dict[str, object], ...] = field(default=TOOL_DEFINITIONS, init=False, repr=False)
 
     def __post_init__(self):
@@ -1388,10 +1421,15 @@ class RepairToolbox:
                 write_once(contract, contracts)
             groups = {"read_only": [], "external_write": [], "fixed_node": sorted(FIXED_NODE_TOOLS)}
             names = {item["name"] for item in definitions}
+            from code_repair.tool_policy import tool_group
+            tool_groups = {name: [] for name in ("inspect", "edit", "execute", "external")}
             for name in sorted(names):
                 groups[tool_access(name, names, self.mcp_client.is_external_write)].append(name)
+            for name in sorted(names | FIXED_NODE_TOOLS):
+                tool_groups[tool_group(name)].append(name)
             trace("tools.contract", "verified", result=contracts,
-                  details={"sha256": digest(contracts), "artifact": contract.name, "access_groups": groups})
+                  details={"sha256": digest(contracts), "artifact": contract.name, "access_groups": groups,
+                           "tool_groups": tool_groups})
         return definitions
 
     def close_mcp_client(self) -> None:
@@ -1407,26 +1445,35 @@ class RepairToolbox:
 
     def validate_model_tool(self, name, arguments, *, normalize=False):
         """Validate role permissions and schemas before executing any call in a model batch."""
+        from code_repair.multi_agent import tool_allowed
+        from code_repair.tool_policy import build_context, decide
+
+        context = build_context(tool=name, principal=self.principal, task_id=self.task_id,
+                                task_path=str(self.workspace_root), risk="read_only")
         if name in FIXED_NODE_TOOLS:
+            decide(context, role_allowed=False)
             return validate_tool_arguments(name, arguments)[1]
-        from code_repair.multi_agent import current_agent_role, tool_allowed
-        role = current_agent_role()
-        if role is not None and not tool_allowed(name, role):
+        if not tool_allowed(name):
+            decide(context, role_allowed=False)
             return {"code": "agent_tool_forbidden", "category": "permission", "message": "当前代理角色无权调用该工具"}
         if name in MODEL_TOOL_ALLOWLIST:
             if name not in self.permitted_model_tools:
+                decide(context, enabled=False)
                 return {"code": "tool_not_allowed", "category": "permission", "message": "工具未获服务端授权"}
-            try:
-                value = TOOL_ARGUMENTS[name].model_validate(dict(arguments))
-                return value.model_dump(exclude_unset=True) if normalize else None
-            except ValidationError as error:
-                return {"code": "tool_arguments_invalid", "category": "validation",
-                        "message": "本地工具参数未通过 Pydantic 校验",
-                        "issues": [{"path": list(item["loc"]), "type": item["type"], "message": item["msg"]}
-                                   for item in error.errors(include_input=False, include_url=False)]}
+            normalized, error = validate_tool_arguments(name, arguments)
+            if error:
+                decide(context, schema_valid=False)
+                return error
+            if normalize:
+                return normalized
+            return None
         if not self.mcp_client:
+            decide(context, enabled=False)
             return {"code": "tool_not_allowed", "category": "permission", "message": "MCP 客户端不可用"}
         error = self.mcp_client.validate_tool_arguments(name, arguments)
+        if error:
+            decide(self.mcp_client.policy_context(name, str(self.workspace_root)),
+                   enabled=error["category"] != "permission", schema_valid=False)
         if normalize:
             return error or dict(arguments)
         return error
@@ -1541,7 +1588,8 @@ class RepairToolbox:
                     restore_checkpoint_workspace(self.workspace_root, self.checkpoint_revision)
             raise RepairToolError("固定验收测试文件发生变化，任务副本已恢复到 checkpoint")
 
-    def apply_patch(self, patch_diff: str, remaining_seconds: float | None = None) -> dict[str, object]:
+    def apply_patch(self, patch_diff: str, remaining_seconds: float | None = None, *,
+                    baseline_manifest=None) -> dict[str, object]:
         """在任务工作区应用补丁，并检查调用方允许修改的路径。"""
         started = time.monotonic()
         self._ensure_test_protection(remaining_seconds)
@@ -1553,6 +1601,7 @@ class RepairToolbox:
             allowed_paths=self.allowed_paths,
             protected_test_targets=self.test_targets,
             protected_test_files=tuple(self.protected_test_hashes),
+            baseline_manifest=baseline_manifest,
         )
 
     def run_tests(self, remaining_seconds: float | None = None) -> dict[str, object]:
@@ -1673,7 +1722,8 @@ class RepairToolbox:
         patch_diff = state["patch_diff"]
         if not isinstance(patch_diff, str):
             raise RepairToolError("状态中没有可应用的补丁")
-        self.apply_patch(patch_diff, remaining_seconds=float(state["remaining_budget"]["seconds"]))
+        self.apply_patch(patch_diff, remaining_seconds=float(state["remaining_budget"]["seconds"]),
+                         baseline_manifest=state.get("patch_baseline_manifest"))
 
     def build_replacement(self, edit: Mapping[str, str]) -> str:
         """Produce a candidate diff from an exact match in the task workspace."""
@@ -1856,6 +1906,42 @@ class RepairToolbox:
             return result
 
     def validate_patch_for_state(self, state: RepairState) -> dict[str, object]:
+        """Reuse complete verification only for the same inputs in this worker run."""
+        from code_repair.recovery_store import file_manifest
+        from code_repair.resilience import current
+        from code_repair.runtime_config import active_manifest
+        from code_repair.tool_policy import build_context, decide, raise_for
+
+        policy = build_context(tool="run_tests", principal=self.principal, task_id=state["task_id"],
+                               task_path=str(self.workspace_root), risk="sandbox_execution")
+        raise_for(decide(policy))
+        context, manifest = current(), active_manifest()
+        if context is None or manifest is None or not state.get("patch_hash"):
+            return self._validate_patch(state)
+        context.check()
+        workspace = digest(file_manifest(self.workspace_root, source=True))
+        key = digest([state["task_id"], context.run_id, manifest, self.checkpoint_revision, state["patch_hash"],
+                      workspace, self.test_targets, self.test_command, self.regression_command, self.reproduce_command,
+                      self._regression_case, self.execution_backend, self.test_timeout_seconds, self.language])
+        cached = self._last_validation
+        if cached and cached[0] == key:
+            report = Path(cached[2]["report_path"])
+            if report.is_file() and hashlib.sha256(report.read_bytes()).hexdigest() == cached[1]:
+                trace("validation.result", "reused", decision="identical_candidate_and_execution_inputs",
+                      details={"patch_hash": state["patch_hash"], "validation_key": key})
+                return deepcopy(cached[2])
+        result = self._validate_patch(state)
+        errors = result.get("failure_errors", [])
+        definite = result["passed"] is True or (result["passed"] is False and errors and
+                   all(error.get("code") == "tests_failed" for error in errors))
+        if definite and not result["timed_out"] and workspace == digest(file_manifest(self.workspace_root, source=True)):
+            report = Path(result["report_path"])
+            self._last_validation = (key, hashlib.sha256(report.read_bytes()).hexdigest(), deepcopy(result))
+        else:
+            self._last_validation = None
+        return result
+
+    def _validate_patch(self, state: RepairState) -> dict[str, object]:
         """同时验证现有测试、基线失败的固定用例以及原复现脚本。"""
         deadline = time.monotonic() + float(state["remaining_budget"]["seconds"])
 
@@ -2067,30 +2153,30 @@ class RepairToolbox:
 
     def _call_model_tool(self, name, arguments, *, remaining_seconds=None):
         """先执行服务端权限校验，再校验参数并分派到固定工具实现。"""
-        if name in FIXED_NODE_TOOLS:
-            issue = validate_tool_arguments(name, arguments)[1]
-            raise Fault(issue["code"], issue["message"], category="permission")
-        from code_repair.multi_agent import current_agent_role, tool_allowed
-        role = current_agent_role()
-        if role is not None and not tool_allowed(name, role):
-            raise Fault(
-                "agent_tool_forbidden",
-                f"{role.value} 代理无权调用工具：{name}",
-                category="permission",
-            )
+        from code_repair.tool_policy import build_context, decide, from_fault, raise_for, record_decision
+
+        issue = self.validate_model_tool(name, arguments)
+        if issue:
+            if issue["code"] == "tool_not_allowed":
+                raise RepairToolError(f"模型不能直接调用工具：{name}")
+            if issue["code"] == "tool_arguments_invalid" and name in MODEL_TOOL_ALLOWLIST:
+                raise RepairToolError("工具参数无效（Schema 校验失败）：请修正字段名称、类型和取值范围")
+            raise Fault(issue["code"], issue["message"], category=issue["category"], issues=issue.get("issues"))
         if remaining_seconds is not None and remaining_seconds <= 0:
             raise RepairToolError("自动运行时间预算已耗尽，无法执行模型请求的工具")
         if name not in MODEL_TOOL_ALLOWLIST:
-            if not self.mcp_client or name not in self.mcp_client.tool_names:
-                raise RepairToolError(f"模型不能直接调用工具：{name}")
             trace("mcp.tool", "authorized", decision="explicit_server_allowlist", details={"model_tool": name})
             return self.mcp_client.call_tool(name, arguments, timeout_seconds=remaining_seconds)
-        if name not in self.permitted_model_tools:
-            raise RepairToolError(f"模型不能直接调用工具：{name}")
+        arguments = TOOL_ARGUMENTS[name].model_validate(dict(arguments)).model_dump()
+        context = build_context(tool=name, principal=self.principal, task_id=self.task_id,
+                                task_path=str(self.workspace_root), risk="read_only")
         try:
-            arguments = TOOL_ARGUMENTS[name].model_validate(dict(arguments)).model_dump()
-        except (ValidationError, TypeError, ValueError):
-            raise RepairToolError("工具参数无效（Schema 校验失败）：请修正字段名称、类型和取值范围") from None
+            for path in ([arguments["path"]] if "path" in arguments else arguments.get("file_paths", [])):
+                _workspace_path(self.workspace_root, path)
+        except RepairToolError as error:
+            record_decision(from_fault(error, context), next_action=error.next_action)
+            raise
+        raise_for(decide(context))
         trace(name, "authorized", parameters=arguments, decision="server_allowlist")
         if name == "read_code":
             return self.read_code(arguments["path"], start_line=arguments.get("start_line"),

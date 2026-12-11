@@ -1841,8 +1841,17 @@ class RepairRunner:
                 self.durable_operations.finish(key, "completed", {"manifest": digest(file_manifest(workspace, source=True))})
                 return result
             return services.restore_checkpoint(state)
+        def apply(state):
+            from code_repair.tool_policy import build_context, decide, raise_for
+
+            policy = build_context(tool="apply_patch", principal=config.get("principal", "local-user"),
+                                   task_id=state["task_id"], task_path=str(workspace), risk="workspace_write")
+            raise_for(decide(policy))
+            baseline = (task.get("progress") or {}).get("baseline_manifest")
+            patch_state = {**state, "patch_baseline_manifest": baseline} if baseline is not None else state
+            return effect("apply_patch", state, lambda: services.apply_patch(patch_state))
         return replace(services,
-            apply_patch=lambda state: effect("apply_patch", state, lambda: services.apply_patch(state)),
+            apply_patch=apply,
             save_case=lambda state: effect("save_case", state, lambda: services.save_case(state)),
             record_rejection=lambda state: effect("reject_patch", state, lambda: services.record_rejection(state)),
             restore_checkpoint=restore)

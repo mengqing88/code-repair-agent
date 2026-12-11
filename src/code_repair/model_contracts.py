@@ -254,8 +254,9 @@ MODEL_TOOL_ALLOWLIST = frozenset(TOOL_ARGUMENTS)
 
 
 class ToolObservation(Contract):
-    schema_version: Literal[1] = 1
+    schema_version: Literal[2] = 2
     tool: str
+    group: Literal["inspect", "edit", "execute", "external"] | None = None
     access: Literal["read_only", "external_write", "fixed_node", "unavailable"]
     status: Literal["succeeded", "failed", "rejected"]
     executed: bool | None
@@ -263,6 +264,13 @@ class ToolObservation(Contract):
     error: dict | None = None
     progress_warning: dict | None = None
     truncated: bool = False
+
+    @model_validator(mode="after")
+    def classify_tool(self):
+        from code_repair.tool_policy import tool_group
+
+        self.group = tool_group(self.tool)
+        return self
 
 
 def tool_access(name, offered, external_write=None):

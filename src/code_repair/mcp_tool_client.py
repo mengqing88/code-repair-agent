@@ -608,6 +608,9 @@ class MCPToolClient:
         timeout = max(0.05, min(float(timeout_seconds or 30.0), 30.0))
         if binding.policy.access == "external_write":
             return self._call_external_write(name, binding, argument_data, timeout)
+        from code_repair.tool_policy import decide, raise_for
+        from code_repair.multi_agent import tool_allowed
+        raise_for(decide(self.policy_context(name), role_allowed=tool_allowed(name)))
         return self._invoke_tool(binding, argument_data, timeout)
 
     def output_schema_digest(self, name):
@@ -694,6 +697,11 @@ class MCPToolClient:
 
     def _call_external_write(self, name, binding, arguments, timeout, expected_key=None):
         from code_repair.tool_context import current_tool_call_id
+        from code_repair.tool_policy import decide, from_fault, raise_for, record_decision
+        from code_repair.multi_agent import tool_allowed
+        context = self.policy_context(name)
+        if not tool_allowed(name):
+            raise_for(decide(context, role_allowed=False))
         call_id = current_tool_call_id()
         if not self.operation_store or not call_id:
             raise Fault("mcp_write_not_journaled", "外部写工具缺少持久操作记录，已拒绝执行", category="permission")
@@ -703,22 +711,32 @@ class MCPToolClient:
         server = next((server.model_dump() for server in (self._servers or [])
                        if server.name == binding.server_name), {})
         from code_repair.input_protection import protect_input
-        key = authorizations.request(self.task_id, self.principal, name, arguments,
-            binding.approval_contract(server),
-            protect_input({"server": binding.server_name, "tool": binding.tool_name, "resource": resource,
-             "endpoint": server.get("url") or {"command": server.get("command"), "args": server.get("args", [])}},
-             settings=self._input_settings))
+        try:
+            key = authorizations.request(self.task_id, self.principal, name, arguments,
+                binding.approval_contract(server),
+                protect_input({"server": binding.server_name, "tool": binding.tool_name, "resource": resource,
+                 "endpoint": server.get("url") or {"command": server.get("command"), "args": server.get("args", [])}},
+                 settings=self._input_settings))
+        except Fault as error:
+            record_decision(from_fault(error, context), next_action=error.next_action)
+            raise
         if expected_key is not None and key != expected_key:
             raise Fault("outbox_binding_changed", "Outbox 与当前用户、工具或配置不一致，已阻止投递", category="permission")
         previous = self.operation_store.lookup(key, task_id=self.task_id, name=name, parameters=arguments)
         if previous and previous["status"] == "completed":
+            decide(context, authorization="approved")
             return previous["result"]
         endpoint_identity = server.get("url") or {"command": server.get("command"),
             "args": server.get("args", []), "cwd": server.get("cwd")}
         resource_key = digest({"endpoint": endpoint_identity, "resource": resource})
         fence_token = self.operation_store.acquire_resource(resource_key, key, self.task_id)
         try:
-            authorizations.consume(key, self.task_id, self.principal)
+            try:
+                authorizations.consume(key, self.task_id, self.principal)
+            except Fault as error:
+                record_decision(from_fault(error, context), next_action=error.next_action)
+                raise
+            decide(context, authorization="approved")
             def deliver():
                 from code_repair.tool_context import delivery_scope
                 if current():

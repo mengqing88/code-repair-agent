@@ -11,7 +11,21 @@ from typing import Mapping, Sequence
 
 from code_repair.resilience import Fault, digest, trace
 
-TOOL_POLICY_VERSION = 1
+TOOL_POLICY_VERSION = 2
+
+
+def tool_group(name: str) -> str | None:
+    from code_repair.model_contracts import MODEL_TOOL_ALLOWLIST
+
+    if name in MODEL_TOOL_ALLOWLIST:
+        return "inspect"
+    if name == "apply_patch":
+        return "edit"
+    if name == "run_tests":
+        return "execute"
+    if name.startswith("mcp__"):
+        return "external"
+    return None
 
 # 稳定决策码：允许 / 禁用 / Schema 错误 / 角色越权 / 审批过期，以及其余已有类别。
 ALLOW = "allow"
@@ -82,8 +96,15 @@ class ToolPolicyDecision:
     context: ToolPolicyContext
     context_fingerprint: str
 
+    @property
+    def action(self) -> str:
+        if self.allowed:
+            return "allow"
+        return "ask" if self.code == APPROVAL_REQUIRED else "deny"
+
     def as_dict(self) -> dict[str, object]:
         return {
+            "action": self.action,
             "code": self.code,
             "reason": self.reason,
             "category": self.category,
@@ -133,11 +154,17 @@ def decide(context: ToolPolicyContext, *, enabled: bool = True, role_allowed: bo
     fingerprint = context_fingerprint(context)
     decision = ToolPolicyDecision(code, default_reason, category, code == ALLOW,
                                   context, fingerprint)
-    trace("tool.policy", "decided", decision=code,
-          details={"reason": default_reason, "next_action": next_action or _next_action(code),
-                   "policy_version": context.policy_version, "risk": context.risk,
-                   "context_fingerprint": fingerprint})
+    record_decision(decision, next_action=next_action)
     return decision
+
+
+def record_decision(decision, *, next_action=""):
+    context = decision.context
+    trace("tool.policy", "decided", decision=decision.code,
+          details={"action": decision.action, "group": tool_group(context.tool),
+                   "reason": decision.reason, "next_action": next_action or _next_action(decision.code),
+                   "policy_version": context.policy_version, "risk": context.risk,
+                   "context_fingerprint": decision.context_fingerprint})
 
 
 def _next_action(code: str) -> str:

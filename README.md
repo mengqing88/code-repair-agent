@@ -48,6 +48,8 @@ macOS 或 Linux 将上述 `npm.cmd` 换成 `npm`。仅处理可信的本地代�
 
 补丁代理使用白名单中的只读工具获取证据。外部 MCP 写工具需要逐项审批，补丁应用与测试由固定流程执行。工作流按状态规则推进，模型可以在补丁生成阶段判断是否还需取证。任务 Trace 提供 `event_type` 和 `event_schema_version`，用于区分路由、调用、验证和恢复事件。
 
+工具按 `inspect`、`edit`、`execute`、`external` 分类。Trace 会记录 `allow`、`ask`、`deny` 裁决。应用补丁前校验涉及文件的基线指纹。相同 worker 中，候选和测试输入一致且报告可核验时，可复用最近一次已完成的验证结果。
+
 CLI 参数可通过以下命令查看：
 
 ```powershell

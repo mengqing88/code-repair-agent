@@ -15,7 +15,7 @@ _span = ContextVar("repair_trace_span", default={})
 
 def trace_event_type(operation, event, *, has_error=False, tool_name=None):
     namespace = operation.split(".", 1)[0]
-    if operation == tool_name or namespace in {"mcp", "tools"} or operation == "model.tool":
+    if operation == tool_name or namespace in {"mcp", "tool", "tools"} or operation == "model.tool":
         family = "tool"
     elif operation.endswith(".route"):
         family = "routing"
@@ -30,8 +30,9 @@ def trace_event_type(operation, event, *, has_error=False, tool_name=None):
     phase = {
         "started": "started", "succeeded": "completed", "completed": "completed",
         "finished": "completed", "committed": "completed", "recorded": "completed",
-        "failed": "failed", "retry": "retry", "selected": "decision", "authorized": "decision",
+        "failed": "failed", "retry": "retry", "selected": "decision", "authorized": "decision", "decided": "decision",
         "schema_rejected": "rejected", "degraded": "degraded", "fallback": "degraded",
+        "reused": "reused",
     }.get(event, "observed")
     if has_error and phase == "completed":
         phase = "failed"
