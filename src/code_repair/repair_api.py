@@ -1128,6 +1128,37 @@ class RepairRunner:
             return task
         return KnowledgeReview(self.knowledge_for_user(user_id), resolve_task=resolve_task)
 
+    def _safe_worker_crash_resume(self, task):
+        """Only read-only worker crashes may be resumed from the saved node."""
+        state = task.get("state") or {}
+        progress = task.get("progress") or {}
+        info = state.get("error_info") or {}
+        if info.get("code") != "worker_crashed" or task.get("worker_stop_unconfirmed"):
+            return False
+        if self.operations.pending_for_task(state["task_id"]):
+            return False
+        if progress.get("in_flight") or progress.get("next_node") not in (
+                "baseline_reproduction", "collect_context", "retrieve_experience",
+                "propose_patch", "apply_patch", "validate_patch", "review_patch"):
+            return False
+        pending_calls = progress.get("pending_calls") or []
+        return all(str(call.get("operation", "")).startswith("mcp.tool.read") for call in pending_calls)
+
+    @staticmethod
+    def _settle_safe_worker_calls(task):
+        """Consume reservations left by a crashed read-only call before resuming."""
+        progress = task.get("progress") or {}
+        budget = task["state"]["remaining_budget"]
+        pending_calls = progress.get("pending_calls") or []
+        for call in pending_calls:
+            if call.get("reservation_charged"):
+                continue
+            budget["tokens"] = max(0, budget["tokens"] - int(call.get("reserved_tokens", 0) or 0))
+            budget["cost"] = max(0, budget["cost"] - float(call.get("reserved_cost", 0) or 0))
+        if pending_calls:
+            task["state"].setdefault("accounting", {}).update(cost_complete=False, usage_complete=False)
+        progress["pending_calls"] = []
+
     def clarify(self, task_id, answer):
         answer = redact(answer.strip(), limit=4000)
         if not answer:
@@ -1135,19 +1166,29 @@ class RepairRunner:
         with self.lock:
             task = self.store.get(task_id)
             state, progress = task["state"], task.get("progress")
+            safe_worker_resume = bool(progress and self._safe_worker_crash_resume(task))
+            normal_clarification = bool(
+                progress and not (state.get("error_info") or {}).get("outcome_unknown")
+                and state.get("awaiting_node") in ("baseline_reproduction", "collect_context", "propose_patch")
+            )
             if (not progress or task["execution"] != "idle" or state["status"] != "needs_input"
-                    or (state.get("error_info") or {}).get("outcome_unknown")
-                    or state.get("awaiting_node") not in ("baseline_reproduction", "collect_context", "propose_patch")):
+                    or not (normal_clarification or safe_worker_resume)):
                 raise HTTPException(409, "当前暂停原因不能通过补充说明继续，请先处理错误记录")
-            node = state["awaiting_node"]
+            node = progress["next_node"] if safe_worker_resume else state["awaiting_node"]
             state.setdefault("clarifications", []).append(answer)
             state.update(status="queued", question=None, last_error=None, error_info=None, awaiting_node=None)
-            if node == "baseline_reproduction":
+            if safe_worker_resume:
+                self._settle_safe_worker_calls(task)
+            elif node == "baseline_reproduction":
                 state.update(reproduction=None, code_evidence=[], case_matches=[], failure_matches=[])
             task["execution"] = "queued"
             progress.update(next_node=node, in_flight=None, interrupted=False, committed_state=deepcopy(state),
                             state_hash=digest(state))
-            self.store.put(task)
+            if safe_worker_resume:
+                with transition_scope("recovery"):
+                    self.store.put(task)
+            else:
+                self.store.put(task)
         trace("task.clarification", "accepted", task_id=task_id, details={"node": node})
         self.submit(task_id, False)
         return self.store.get(task_id)

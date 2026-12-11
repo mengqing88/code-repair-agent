@@ -164,6 +164,17 @@ const running = computed(() => task.value !== null && task.value.execution !== "
 const canRerun = computed(() => task.value?.execution === "idle" && !!task.value.config.checkpoint
   && !!task.value.config.execution_manifest_hash && !task.value.worker_stop_unconfirmed
   && !task.value.state.error_info?.outcome_unknown && !task.value.pending_external_operations?.length);
+const canClarifyAfterWorkerCrash = computed(() => {
+  const current = task.value;
+  const info = current?.state.error_info;
+  return current?.execution === "idle"
+    && current.state.status === "needs_input"
+    && info?.code === "worker_crashed"
+    && !current.worker_stop_unconfirmed
+    && !current.pending_external_operations?.length
+    && !current.progress?.in_flight
+    && !!current.progress?.next_node;
+});
 const timeline = computed(() => buildTimeline(task.value, traceEvents.value));
 const budgetLabels: Record<BudgetKind, string> = {
   runtime: "时间预算耗尽",
@@ -620,8 +631,9 @@ onUnmounted(() => { generation++; clearTimeout(poll); closeTaskStream(); window.
           <ul v-if="task.state.question && task.state.clarification_reasons?.length" class="clarification-reasons">
             <li v-for="reason in task.state.clarification_reasons" :key="reason">{{ reason }}</li>
           </ul>
-          <form v-if="task.state.status === 'needs_input' && task.state.awaiting_node && task.state.awaiting_node !== 'tool_authorization' && !task.state.error_info?.outcome_unknown" class="resolution-form" @submit.prevent="submitClarification">
-            <label class="field"><span>补充说明</span><textarea v-model="clarificationAnswer" maxlength="4000" rows="3" :disabled="busy" placeholder="填写触发输入、操作步骤或预期结果" /></label>
+          <form v-if="(task.state.status === 'needs_input' && task.state.awaiting_node && task.state.awaiting_node !== 'tool_authorization' && !task.state.error_info?.outcome_unknown) || canClarifyAfterWorkerCrash" class="resolution-form" @submit.prevent="submitClarification">
+            <label class="field"><span>补充说明</span><textarea v-model="clarificationAnswer" maxlength="4000" rows="3" :disabled="busy" :placeholder="canClarifyAfterWorkerCrash ? '补充触发条件、操作步骤或你希望继续核对的内容' : '填写触发输入、操作步骤或预期结果'" /></label>
+            <p v-if="canClarifyAfterWorkerCrash" class="input-hint">本次中断只涉及只读调用，未发现待核对的外部写操作。提交后会从已保存的阶段继续执行。</p>
             <button class="button primary" :disabled="busy || !clarificationAnswer.trim()">{{ busy ? '提交中…' : '补充并继续任务' }}</button>
           </form>
           <div v-if="task.pending_tool_authorizations?.length && task.state.awaiting_node === 'tool_authorization'" class="resolution-form">
