@@ -1133,7 +1133,7 @@ class RepairRunner:
         state = task.get("state") or {}
         progress = task.get("progress") or {}
         info = state.get("error_info") or {}
-        if info.get("code") != "worker_crashed" or task.get("worker_stop_unconfirmed"):
+        if info.get("code") not in {"worker_crashed", "usage_unknown"} or task.get("worker_stop_unconfirmed"):
             return False
         if self.operations.pending_for_task(state["task_id"]):
             return False
@@ -1142,6 +1142,8 @@ class RepairRunner:
                 "propose_patch", "apply_patch", "validate_patch", "review_patch"):
             return False
         pending_calls = progress.get("pending_calls") or []
+        if info.get("code") == "usage_unknown" and not pending_calls:
+            return False
         return all(str(call.get("operation", "")).startswith("mcp.tool.read") for call in pending_calls)
 
     @staticmethod

@@ -169,11 +169,12 @@ const canClarifyAfterWorkerCrash = computed(() => {
   const info = current?.state.error_info;
   return current?.execution === "idle"
     && current.state.status === "needs_input"
-    && info?.code === "worker_crashed"
+    && (info?.code === "worker_crashed" || info?.code === "usage_unknown")
     && !current.worker_stop_unconfirmed
     && !current.pending_external_operations?.length
     && !current.progress?.in_flight
-    && !!current.progress?.next_node;
+    && !!current.progress?.next_node
+    && (info.code !== "usage_unknown" || !!current.progress?.pending_calls?.length)
 });
 const timeline = computed(() => buildTimeline(task.value, traceEvents.value));
 const budgetLabels: Record<BudgetKind, string> = {
