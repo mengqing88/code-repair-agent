@@ -139,7 +139,10 @@ def _review_patch(state, toolbox, model_call=None):
                                             execution_backend=getattr(toolbox, "execution_backend", None)),
                 "patch_hash": state["patch_hash"], "reviewer_version": 1}
     data = protect_input({"report": state["original_report"], "patch": patch,
-                          "sources": sources, "validation": state.get("validation")})
+                          "sources": sources, "validation": state.get("validation"),
+                          **({"verification": state["verification"],
+                              "confirmed_discount": state.get("confirmed_discount")}
+                             if state.get("verification") else {})})
     if len(json.dumps(data, ensure_ascii=False)) > 180_000 or not sources:
         raise Fault("review_context_incomplete", "完整审查证据超限或为空，不能放行", category="validation")
     prompt = (

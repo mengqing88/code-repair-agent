@@ -79,6 +79,7 @@ export function taskPayload(draft: TaskDraft) {
     ...(draft.sourceType === "zip_archive" ? { archive_base64: draft.archiveBase64 ?? null } : {}),
     language: draft.language, test_command: draft.testCommand, reproduce_command: draft.reproduceCommand,
     regression_command: draft.regressionCommand || "",
+    ...(draft.verification ? { verification: draft.verification } : {}),
     error_report: draft.errorReport, test_target: draft.testTarget,
     ...(draft.confirmedPlan ? { confirmed_plan: draft.confirmedPlan } : {}),
   };
@@ -148,8 +149,8 @@ export const taskStreamUrl = (id: string, cursor = 0) =>
   `/api/tasks/${encodeURIComponent(id)}/stream?cursor=${encodeURIComponent(cursor)}&account_id=${encodeURIComponent(accountId)}`;
 export const reviewTask = (id: string, decision: ReviewRecord["decision"], reason: string, patchHash: string) =>
   request<RepairTask>(`/api/tasks/${encodeURIComponent(id)}/review`, { decision, reason, patch_hash: patchHash });
-export const clarifyTask = (id: string, answer: string) =>
-  request<RepairTask>(`/api/tasks/${encodeURIComponent(id)}/clarification`, { answer }, undefined, validTask);
+export const clarifyTask = (id: string, answer: string, recheck?: string) =>
+  request<RepairTask>(`/api/tasks/${encodeURIComponent(id)}/clarification`, { answer, recheck }, undefined, validTask);
 export const extendTaskBudget = (id: string, grant: BudgetExtensionRequest) =>
   request<RepairTask>(`/api/tasks/${encodeURIComponent(id)}/budget`, grant, undefined, validTask);
 export const resolveToolOutcome = (id: string, operation_id: string, outcome: "completed" | "not_applied", evidence: string) =>

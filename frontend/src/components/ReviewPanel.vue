@@ -8,7 +8,13 @@ const activeTab = ref<"patch" | "evidence" | "tests">("patch");
 const rejecting = ref(false);
 const reason = ref("");
 const error = ref("");
-const canReview = computed(() => !props.busy && !props.task.review && props.task.state.status === "reviewable"
+const latest = computed(() => props.task.state.verification_history?.at(-1));
+const verified = computed(() => props.task.state.validation?.passed && (!props.task.state.verification ||
+  (latest.value?.patch_hash === props.task.state.patch_hash && latest.value?.status === "passed")));
+const labels: Record<string, string> = {
+  passed: "通过", failed: "发现反例", incomplete: "部分验证", unavailable: "无法运行", timeout: "超时"
+};
+const canReview = computed(() => verified.value && !props.busy && !props.task.review && props.task.state.status === "reviewable"
   && props.task.state.validation?.passed === true && props.task.state.validation.patch_hash === props.task.state.patch_hash);
 const patchLines = computed(() => (props.task.state.patch_diff ?? "").split("\n").map((text, index) => ({
   number: index + 1, text, kind: text.startsWith("+") ? "added" : text.startsWith("-") ? "removed" : "context",
@@ -31,8 +37,32 @@ function downloadPatch() {
     <div class="review-intro">
       <div class="review-symbol"><AppIcon name="branch" /></div>
       <div><span class="eyebrow">人工审核</span><h2>每一处修改，由你确认。</h2><p>核对修复依据与验收结果，再决定是否接受补丁。</p></div>
-      <span class="badge" :class="task.state.validation?.passed ? 'neutral' : 'amber'">{{ task.state.validation?.passed ? '验证已通过' : '尚未通过验证' }}</span>
+      <span class="badge" :class="verified ? 'neutral' : 'amber'">{{ verified ? '验证已通过' : '尚未通过验证' }}</span>
     </div>
+    <section v-if="latest" class="joint">
+      <strong>联合验证 · {{ latest.rule }}</strong>
+      <details v-for="(row, index) in task.state.verification_history" :key="index" :open="row === latest">
+        <summary>第 {{ index + 1 }} 轮 · {{ row.patch_hash.slice(0, 10) }} · {{ labels[row.status] }}</summary>
+        <p v-if="row.design">{{ row.design.rationale }}</p>
+        <p v-if="row.size">{{ row.size.files }} 个文件 · +{{ row.size.added }} / −{{ row.size.removed }}</p>
+        <p v-for="probe in row.probes" :key="probe.id">历史反例 {{ probe.id.slice(0,8) }} · {{ probe.kind === 'refuted' ? '未再出现' : probe.kind === 'executed' ? '再次出现' : '无法验证' }}</p>
+        <template v-for="(batch, i) in [row.regression, row.independent]" :key="i">
+          <div v-if="batch">
+            <strong>{{ i ? '独立抽检' : '契约与已知反例' }} · {{ batch.count }} 例</strong>
+            <p v-for="entry in batch.targets" :key="entry.path + entry.function + entry.http">
+              {{ entry.http ? 'HTTP' : '模块' }} · {{ entry.path }} / {{ entry.function }} · {{ labels[entry.status] }} {{ entry.reason }}
+            </p>
+            <p v-if="batch.failure">反例 {{ batch.failure.path }} · {{ JSON.stringify(batch.failure.args) }} → 实际 {{ batch.failure.actual }}，应为 {{ batch.failure.expected }}</p>
+          </div>
+        </template>
+        <p v-if="row.reduced">缩小后的订单（分） {{ row.reduced.join('、') }}</p>
+        <div v-if="row.variants?.length"><strong>改动对照 · 契约测试</strong>
+          <p v-for="variant in row.variants" :key="variant.label">{{ variant.label }} · {{ labels[variant.status] }}</p>
+          <p>完整补丁 · {{ labels[row.status] }}</p>
+        </div>
+      </details>
+      <details v-if="task.state.original_candidate"><summary>对照精简前的补丁 · {{ task.state.original_candidate.patch_hash.slice(0,10) }}</summary><pre>{{ task.state.original_candidate.patch_diff }}</pre></details>
+    </section>
     <div class="review-tabs" role="group" aria-label="审核内容">
       <button :class="{ active: activeTab === 'patch' }" :aria-pressed="activeTab === 'patch'" @click="activeTab = 'patch'">补丁差异</button>
       <button :class="{ active: activeTab === 'evidence' }" :aria-pressed="activeTab === 'evidence'" @click="activeTab = 'evidence'">根因与复现</button>
@@ -124,3 +154,12 @@ function downloadPatch() {
     </div>
   </section>
 </template>
+
+<style scoped>
+.joint { border: 1px solid #8798a655; border-radius: 12px; padding: 16px; overflow-wrap: anywhere; }
+.joint details { margin-top: 12px; font-size: 14px; }
+.joint summary { cursor: pointer; font-weight: 600; }
+.joint p { margin: 6px 0; }
+.joint div { margin-top: 10px; padding-left: 12px; border-left: 2px solid #689b96; }
+.joint pre { overflow: auto; max-height: 22rem; }
+</style>

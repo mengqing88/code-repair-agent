@@ -85,6 +85,8 @@ class AdversarialReview(TypedDict):
     checks: NotRequired[list[dict[str, object]]]
     patch_hash: NotRequired[str]
     reviewer_version: NotRequired[int]
+    joint: NotRequired[dict]
+    required_probes: NotRequired[list[dict]]
 
 
 class RemainingBudget(TypedDict):
@@ -187,6 +189,15 @@ class RepairState(TypedDict):
     # agent_messages：代理之间的结构化交接记录；不把自然语言对话作为调度协议。
     agent_messages: NotRequired[list[dict[str, object]]]
     experience_retrieval_pending: NotRequired[bool]
+    verification: NotRequired[dict]
+    verification_history: NotRequired[list[dict]]
+    recheck_requests: NotRequired[list[str]]
+    test_design: NotRequired[dict]
+    confirmed_discount: NotRequired[str]
+    known_cases: NotRequired[list]
+    required_probes: NotRequired[list[dict]]
+    original_candidate: NotRequired[dict]
+    fixed_candidate: NotRequired[str | None]
 
 
 def create_initial_state(

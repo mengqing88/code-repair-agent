@@ -3,7 +3,24 @@ export type SourceType = "code_file" | "python_file" | "git_repository" | "paste
 
 export interface ProjectFileInput { path: string; content_base64: string; }
 
-/** 任务草稿只保存在页面内存中，刷新页面后清空。 */
+interface JointTarget { language: string; path: string; function: string; via_http?: boolean }
+interface VerificationBatch {
+  count: number;
+  targets: {path: string; function: string; http: boolean; status: string; reason?: string}[];
+  failure?: { path: string; args: unknown[]; expected: unknown; actual: unknown } | null;
+}
+interface JointReport {
+  status: string;
+  rule: string;
+  patch_hash: string;
+  regression?: VerificationBatch;
+  independent?: VerificationBatch;
+  reduced?: number[];
+  size?: {files: number; added: number; removed: number};
+  probes?: {id: string; kind: string}[];
+  variants?: {label: string; status: string}[];
+  design?: {rationale: string};
+}
 export interface TaskDraft {
   sourceType: SourceType;
   path: string;
@@ -20,6 +37,7 @@ export interface TaskDraft {
   testCommand: string;
   reproduceCommand: string;
   regressionCommand?: string;
+  verification?: {rule: string; targets: JointTarget[]; service?: JointTarget; lower?: number; upper?: number; simplify: boolean};
   /** 用户在提交前明确确认的只读计划版本；未预览时不发送。 */
   confirmedPlan?: RepairPlan | null;
 }
@@ -145,6 +163,9 @@ export interface RepairTask {
   review: ReviewRecord | null;
   config: { workspace: string; checkpoint: string | null; test_targets: string[]; execution_manifest_hash?: string };
   state: {
+    verification?: { rule: string };
+    original_candidate?: { patch_diff: string; patch_hash: string };
+    verification_history?: JointReport[];
     task_id: string;
     status: string;
     diagnosis: string | null;

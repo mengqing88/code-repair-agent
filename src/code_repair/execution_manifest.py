@@ -408,6 +408,8 @@ def verify(task, directory, *, runtime=False):
     if protect_input(task["state"].get("original_report")) != manifest["task"].get("initial_state", {}).get("original_report"):
         raise Fault("configuration_changed", "任务原始缺陷描述与冻结清单不一致", category="validation")
     verify_stage_budget(task, manifest)
+    if protect_input(task["state"].get("verification")) != manifest["task"].get("initial_state", {}).get("verification"):
+        raise Fault("configuration_changed", "联合验证规则与清单不一致", category="validation")
     from code_repair.project_conventions import verify_snapshot
     verify_snapshot(manifest.get("conventions"), task["config"].get("project_conventions"))
     # Optional operator-managed execution profile. Legacy tasks without one keep

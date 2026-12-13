@@ -42,6 +42,7 @@ from code_repair.user_accounts import UserAccounts, SESSION_COOKIE, SESSION_SECO
 from code_repair.personal_memory import PersonalMemory, MemoryInput, memory_scope
 from code_repair.conversation_memory import Conversations, ChatInput, CandidateInput, conversation_lock
 from code_repair.task_lifecycle import transition_scope
+from code_repair.verification import VerificationPlan
 
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "testserver"}
@@ -175,6 +176,7 @@ class ConventionInput(BaseModel):
 
 
 class TaskInput(BaseModel):
+    verification: VerificationPlan | None = None
     model_config = ConfigDict(extra="forbid")
     source_type: Literal["code_file", "python_file", "git_repository", "pasted_code", "directory", "zip_archive"]
     path: str = Field(default="", max_length=4096)
@@ -253,6 +255,8 @@ class TaskInput(BaseModel):
 
     def persisted_input(self):
         result = self.model_dump(exclude={"project_files", "archive_base64"})
+        if self.verification is None:
+            result.pop("verification", None)
         if self.project_files is not None:
             result["project_files"] = [{"path": item.path,
                 "sha256": hashlib.sha256(decode_base64(item.content_base64, MAX_FILE_BYTES)).hexdigest()}
@@ -322,6 +326,7 @@ class PlanPreviewInput(BaseModel):
 class ClarificationInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     answer: str = Field(min_length=1, max_length=4000)
+    recheck: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}:[1-9][0-9]{0,8}$")
 
 
 class DeadLetterInput(BaseModel):
@@ -1161,13 +1166,15 @@ class RepairRunner:
             task["state"].setdefault("accounting", {}).update(cost_complete=False, usage_complete=False)
         progress["pending_calls"] = []
 
-    def clarify(self, task_id, answer):
+    def clarify(self, task_id, answer, recheck=None):
         answer = redact(answer.strip(), limit=4000)
         if not answer:
             raise HTTPException(422, "补充说明不能为空")
         with self.lock:
             task = self.store.get(task_id)
             state, progress = task["state"], task.get("progress")
+            if recheck and recheck in state.get("recheck_requests", []):
+                return task
             safe_worker_resume = bool(progress and self._safe_worker_crash_resume(task))
             normal_clarification = bool(
                 progress and not (state.get("error_info") or {}).get("outcome_unknown")
@@ -1177,6 +1184,16 @@ class RepairRunner:
                     or not (normal_clarification or safe_worker_resume)):
                 raise HTTPException(409, "当前暂停原因不能通过补充说明继续，请先处理错误记录")
             node = progress["next_node"] if safe_worker_resume else state["awaiting_node"]
+            if state.get("fixed_candidate") and not safe_worker_resume:
+                identity = hashlib.sha256(state["fixed_candidate"].encode()).hexdigest()
+                history = state.get("verification_history", [])
+                if (answer != "复验" or not history or history[-1]["status"] != "incomplete"
+                        or identity != state["patch_hash"] or history[-1]["patch_hash"] != identity
+                        or recheck != f"{identity}:{len(history)}"):
+                    raise HTTPException(409, "复验版本已变化，请刷新任务确认候选")
+                state.setdefault("recheck_requests", []).append(recheck)
+            elif recheck:
+                raise HTTPException(409, "当前阶段无需复验")
             state.setdefault("clarifications", []).append(answer)
             state.update(status="queued", question=None, last_error=None, error_info=None, awaiting_node=None)
             if safe_worker_resume:
@@ -1415,6 +1432,8 @@ class RepairRunner:
             shutil.rmtree(directory, ignore_errors=True)
             raise
         convention_snapshot = snapshot(conventions) if conventions else None
+        if request.verification:
+            state["verification"] = request.verification.model_dump()
         if import_summary and import_summary["skipped_count"]:
             state["warnings"] = [f"项目导入已排除 {import_summary['skipped_count']} 项凭据、依赖或缓存路径。"]
         if convention_snapshot:
@@ -2351,6 +2370,10 @@ class RepairRunner:
                 raise HTTPException(409, "任务已有审核决定")
             validation = state.get("validation") or {}
             actual_hash = hashlib.sha256((state.get("patch_diff") or "").encode("utf-8")).hexdigest()
+            if state.get("verification"):
+                from code_repair.joint_review import matches_candidate
+                if not matches_candidate(state, (state.get("adversarial_review") or {}).get("joint")):
+                    raise HTTPException(409, "联合验证结果与当前补丁不一致")
             if (task["execution"] != "idle" or state["status"] != "reviewable"
                     or validation.get("passed") is not True or state.get("patch_hash") != request.patch_hash
                     or validation.get("patch_hash") != request.patch_hash or actual_hash != request.patch_hash):
@@ -3052,7 +3075,7 @@ def create_app(data_root: Path | None = None):
     @app.post("/api/tasks/{task_id}/clarification", status_code=202)
     def clarify_task(task_id: str, value: ClarificationInput, request: Request):
         runner.store.get_owned(task_id, request.state.user["id"])
-        return runner.task_with_pending_operations(runner.clarify(task_id, value.answer))
+        return runner.task_with_pending_operations(runner.clarify(task_id, value.answer, value.recheck))
 
     @app.post("/api/tasks/{task_id}/budget", status_code=202)
     def extend_task_budget(task_id: str, value: BudgetExtensionInput, request: Request):

@@ -1,0 +1,131 @@
+"""Run a public or held-out input batch in a disposable workspace."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from time import monotonic
+
+from code_repair.docker_executor import run_execution
+from code_repair.resilience import Fault, digest
+from code_repair.verification import expected
+
+# The child sees inputs only. Expected values and scoring stay with the parent.
+_PYTHON = """
+import importlib.util, json, pathlib, sys, threading, subprocess
+def load(target):
+    path = pathlib.Path(target['path']).resolve()
+    sys.path[:0] = [str(path.parent), str(pathlib.Path.cwd())]
+    spec = importlib.util.spec_from_file_location('checked_module', path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return getattr(mod, target['function'])
+data = json.loads(sys.argv[1])
+if data.get('service'):
+    server = load(data['service'])(('127.0.0.1', 0))
+    with server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            data['url'] = 'http://127.0.0.1:' + str(server.server_port)
+            subprocess.run(['node', '--input-type=module', '-e', sys.argv[2], json.dumps(data)], check=True)
+        finally:
+            server.shutdown()
+else:
+    fn = load(data['target'])
+    print('JOINT_RESULT=' + json.dumps([fn(*args) for args in data['inputs']], allow_nan=False))
+"""
+
+_NODE = """
+import { pathToFileURL } from 'node:url';
+const {target, inputs, url} = JSON.parse(process.argv[1]);
+const module = await import(pathToFileURL(target.path).href);
+const fn = module[target.function] ?? module.default?.[target.function];
+const results = [];
+for (const args of inputs) results.push(await fn(...(url ? [url, ...args] : args)));
+console.log("JOINT_RESULT=" + JSON.stringify(results));
+"""
+
+
+def run_target(toolbox, root, plan, target, inputs, timeout):
+    data = {"target": target.model_dump(), "inputs": inputs}
+    if target.via_http:
+        data["service"] = plan.service.model_dump()
+    encoded = json.dumps(data, separators=(",", ":"))
+    if target.language == "python" or target.via_http:
+        python = "python" if toolbox.execution_backend == "docker" else sys.executable
+        argv = [python, "-I", "-B", "-c", _PYTHON, encoded, _NODE]
+    else:
+        argv = ["node", "--input-type=module", "-e", _NODE, encoded]
+    env = {k: v for k, v in os.environ.items() if k.upper() in {"PATH", "SYSTEMROOT", "TEMP", "TMP"}}
+    with tempfile.TemporaryDirectory(dir=root.parent, prefix="verify-") as temp:
+        workspace = Path(temp) / "source"
+        def ignore(directory, names):
+            excluded = shutil.ignore_patterns(".git", ".env*", ".mcp.json", "__pycache__")(directory, names)
+            for name in names:
+                item = Path(directory) / name
+                if item.is_symlink() or (hasattr(item, "is_junction") and item.is_junction()):
+                    excluded.add(name)
+            return excluded
+        shutil.copytree(root, workspace, ignore=ignore)
+        for entry in [target, plan.service] if target.via_http else [target]:
+            path = (workspace / entry.path).resolve()
+            if not path.is_relative_to(workspace.resolve()) or not path.is_file():
+                raise ValueError("验证模块不可用")
+        result = run_execution(argv, workspace=workspace, timeout=timeout, backend=toolbox.execution_backend,
+                               host_env=env, task_id=toolbox.task_id)
+        if result.returncode or len(result.stdout or "") > 64000:
+            raise ValueError("模块未完成执行")
+        rows = [line for line in result.stdout.splitlines() if line.startswith("JOINT_RESULT=")]
+        if len(rows) != 1:
+            raise ValueError("验证回执缺失或重复")
+        values = json.loads(rows[0].removeprefix("JOINT_RESULT="))
+        if not isinstance(values, list) or len(values) != len(inputs):
+            raise ValueError("验证回执数量不符")
+        return values
+
+
+def check_batch(toolbox, root, plan, inputs, deadline):
+    reports, failures = [], []
+    for target in plan.targets:
+        report = {"path": target.path, "function": target.function, "http": target.via_http,
+                  "language": target.language}
+        reports.append(report)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            report["status"] = "timeout"
+            continue
+        try:
+            values = run_target(toolbox, root, plan, target, inputs, min(remaining, 12))
+        except Fault as error:
+            if error.outcome_unknown or error.category not in {"transient", "environment"}:
+                raise
+            report["status"] = "unavailable"
+            continue
+        except subprocess.TimeoutExpired:
+            report["status"] = "timeout"
+            continue
+        except (OSError, ValueError) as error:
+            report["status"] = "unavailable"
+            report["reason"] = ("检查运行时和文件权限" if isinstance(error, OSError) else
+                                "检查模块路径、导出函数、项目依赖及返回值格式")
+            continue
+        report["status"] = "passed"
+        report["output_hash"] = digest(values)
+        for args, actual in zip(inputs, values):
+            wanted = expected(plan, args)
+            if type(actual) is not type(wanted) or actual != wanted:
+                report["status"] = "failed"
+                failures.append({"path": target.path, "function": target.function, "http": target.via_http,
+                                 "args": args, "expected": wanted,
+                                 "actual": actual if type(actual) in (bool, int) else "返回类型不符"})
+                break
+    status = "failed" if failures else "passed"
+    if not failures and any(r["status"] != "passed" for r in reports):
+        status = "incomplete"
+    return {"status": status, "targets": reports, "count": len(inputs),
+            "batch": digest(inputs), "failure": failures[0] if failures else None}

@@ -65,6 +65,11 @@ def validate_transition(previous, task):
         if not verified and not restoring_redelivery:
             raise Fault("invalid_task_transition", "未知操作结果未核实，禁止进入执行队列", category="conflict")
     if target == "reviewable" and source != "reviewable":
+        if state.get("verification"):
+            evidence = (state.get("adversarial_review") or {}).get("joint") or {}
+            from code_repair.joint_review import matches_candidate
+            if not matches_candidate(state, evidence):
+                raise Fault("joint_incomplete", "当前补丁尚未通过联合验证", category="validation")
         validation = state.get("validation") or {}
         review = state.get("adversarial_review") or {}
         if (not state.get("patch_hash") or validation.get("passed") is not True

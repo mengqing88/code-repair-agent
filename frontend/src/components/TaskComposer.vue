@@ -2,6 +2,7 @@
 import { computed, ref, watch } from "vue";
 import type { RepairPlan, SourceType, TaskDraft } from "../types";
 import AppIcon from "./AppIcon.vue";
+import JointPlan from "./JointPlan.vue";
 import { planPayload, previewPlan } from "../api";
 import { fileBase64, readErrorReport, readProjectFolder, validateArchive } from "../project-upload";
 
@@ -52,6 +53,7 @@ function updateLanguage(value: string) {
 function selectSource(source: SourceType) {
   if (draft.value.sourceType !== source) {
     draft.value.path = ""; draft.value.fileName = ""; draft.value.fileContent = null;
+    draft.value.verification = undefined;
     draft.value.projectFiles = null; draft.value.archiveBase64 = null; importNotice.value = "";
   }
   draft.value.sourceType = source;
@@ -178,6 +180,11 @@ function confirmPlan() {
 /** 检查必需输入，确认后由父组件提交给本地 Python 服务。 */
 function submit() {
   if (reading.value) return;
+  const contract = draft.value.verification;
+  if (contract?.rule === "integer_range" && Number(contract.lower) >= Number(contract.upper)) {
+    error.value = "联合验证下界必须小于上界。";
+    return;
+  }
   const inferProject = ["directory", "zip_archive"].includes(draft.value.sourceType) && draft.value.language === "auto";
   if (
     draft.value.sourceType === "pasted_code" &&
@@ -401,6 +408,7 @@ function submit() {
         />
       </div>
     </details>
+    <JointPlan v-model="draft" />
     <div class="section-divider" />
     <div class="section-heading">
       <div>

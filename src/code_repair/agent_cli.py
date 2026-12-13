@@ -64,6 +64,7 @@ def make_parser() -> argparse.ArgumentParser:
     source.add_argument("--code-text", help="直接粘贴的代码文本")
     parser.add_argument("--code-name", help="粘贴代码在任务副本中的文件名，默认按语言选择扩展名")
     parser.add_argument("--language", default="auto", help="代码语言，默认按文件名自动识别")
+    parser.add_argument("--verification", help="联合验证规则 JSON 文件")
 
     # add_argument() 在解析器上登记版本选项，不加入上面的互斥组，值保存到 args.revision。
     # 此处未设置 required=True，所以可省略；这些选项未提供时的默认值都是 None。
@@ -409,6 +410,10 @@ def _run_repair_workflow_scoped(args, source, error_report, project_root):
         code_text=args.code_text,
     )
     initial_state["remaining_budget"]["seconds"] = context.remaining()
+    if getattr(args, "verification", None):
+        from code_repair.verification import VerificationPlan
+        plan = VerificationPlan.model_validate_json(Path(args.verification).read_bytes())
+        initial_state["verification"] = plan.model_dump()
     # 约定只能来自操作者显式指定的文件；仓库内的说明文档不会被读取成约定。
     convention_snapshot = None
     if getattr(args, "convention_file", None):
@@ -512,6 +517,7 @@ def _update_workflow_result(result: dict[str, object], state: RepairState) -> No
         "elapsed_seconds": state["elapsed_seconds"],
         "remaining_budget": state["remaining_budget"],
         "diagnosis": state["diagnosis"],
+        "verification_history": state.get("verification_history", []),
         "patch_hash": state["patch_hash"],
         "validation": validation,
         "question": state["question"],

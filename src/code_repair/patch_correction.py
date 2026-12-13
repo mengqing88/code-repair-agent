@@ -108,7 +108,6 @@ def split_patch(patch: str) -> PatchDocument:
         if _DIFF_START.match(line):
             starts.append(index)
         elif (line.startswith("--- ") and index + 1 < len(lines) and lines[index + 1].startswith("+++ ")
-              and (index == 0 or not lines[index - 1].strip())
               and not _inside_hunk(lines, index)):
             # 兼容没有 diff --git 头的单文件补丁；hunk 内部的行不算文件头。
             starts.append(index)
@@ -126,10 +125,14 @@ def _inside_hunk(lines: Sequence[str], index: int) -> bool:
     """判断该行是否位于某个已开始的 hunk 正文里。"""
     for position in range(index - 1, -1, -1):
         line = lines[position]
-        if _HUNK.match(line):
-            return True
+        match = re.match(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", line)
+        if match:
+            body = lines[position+1:index]
+            return (sum(row.startswith((" ", "-")) for row in body) != int(match[1] or 1)
+                    or sum(row.startswith((" ", "+")) for row in body) != int(match[2] or 1))
         if _DIFF_START.match(line):
-            return False
+            # This header belongs to the existing Git file section.
+            return True
         if line.startswith("@@"):
             return True
     return False

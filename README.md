@@ -63,3 +63,35 @@ uv run --frozen --no-sync code-repair --help
 ```
 
 配置与日常操作见 [部署指南](deploy/README.md)、[工作台说明](frontend/README.md) 和 [经验导入说明](history_cases/README.md)。
+
+## 联合验证与反例复测
+
+在工作台选择“联合验证”，填写每个入口的仓库相对路径和导出函数。CLI 可用 `--verification contract.json`，创建任务 API 可将同一对象作为 `verification` 字段提交。留空沿用单任务流程。主项目仍需要可复现的错误报告和固定测试，非 Python 主项目还要提供项目要求的复现与测试命令。
+
+例如，服务端和客户端必须对“耗时不超过上限”给出一致判断。下面的配置要求三个函数对同一组输入返回布尔值。
+
+```json
+{
+  "rule": "less_equal",
+  "targets": [
+    {"language": "python", "path": "limits.py", "function": "within"},
+    {"language": "typescript", "path": "client.ts", "function": "within"},
+    {"language": "javascript", "path": "api.js", "function": "request", "via_http": true}
+  ],
+  "service": {"language": "python", "path": "server.py", "function": "start"},
+  "simplify": true
+}
+```
+
+- `within(elapsed, timeout)` 返回 `elapsed <= timeout`。模块入口可用 Python 同步函数或 Node.js 可直接加载的 JS、TS 导出函数。TS 需兼容 Node 原生类型擦除。依赖需预装，入口不要向标准输出打印日志。
+- HTTP 联调时，`start(address)` 接收回环地址与随机端口请求，返回 Python `HTTPServer` 实例。客户端 `request(baseUrl, elapsed, timeout)` 负责真实请求并返回业务判断。没有 HTTP 入口时请省略 `service`。
+- `integer_range` 检查单个整数是否落在 `lower` 到 `upper` 的闭区间。`item_discount` 和 `order_discount` 接收整数分数组，分别按逐件和整单计算 10% 优惠，四舍五入到分。`ask_discount` 会先用两件各 5 分的商品询问取整规则。
+- 初次使用 Docker 时先构建基础镜像与联合镜像，在启动后端前设置运行镜像。如果已按语言配置镜像，需为主语言指定联合镜像。
+
+```powershell
+docker build -t code-repair-sandbox:py311 deploy/docker/runner
+docker build -t code-repair-sandbox:joint -f deploy/docker/runner/Dockerfile.joint deploy/docker/runner
+$env:REPAIR_DOCKER_IMAGE = "code-repair-sandbox:joint"
+```
+
+每版补丁先通过固定测试和独立审查，再复测已确认的反例，并使用新的开发样例检查所有入口。失败后保留可复测的输入，回到基线重新修复。候选精简会额外消耗尝试次数和审查预算，可用 `simplify: false` 关闭。缺少运行条件时，在任务页核对部分结果，恢复原环境后点击“复验同一补丁”。只有通过验证的当前版本可交由人工接受。

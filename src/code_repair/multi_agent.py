@@ -26,6 +26,7 @@ class AgentRole(StrEnum):
     PATCHER = "patcher"
     VALIDATOR = "validator"
     REVIEWER = "reviewer"
+    TEST_DESIGNER = "test_designer"
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,7 @@ ROLE_POLICIES: dict[AgentRole, AgentPolicy] = {
     ),
     AgentRole.VALIDATOR: AgentPolicy("验证代理", frozenset({"read_code"})),
     AgentRole.REVIEWER: AgentPolicy("对抗审查代理", frozenset({"read_code", "search_code"})),
+    AgentRole.TEST_DESIGNER: AgentPolicy("独立测试设计员", frozenset()),
 }
 
 _active_role: ContextVar[AgentRole | None] = ContextVar("repair_active_agent_role", default=None)

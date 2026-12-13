@@ -1922,7 +1922,8 @@ class RepairToolbox:
         workspace = digest(file_manifest(self.workspace_root, source=True))
         key = digest([state["task_id"], context.run_id, manifest, self.checkpoint_revision, state["patch_hash"],
                       workspace, self.test_targets, self.test_command, self.regression_command, self.reproduce_command,
-                      self._regression_case, self.execution_backend, self.test_timeout_seconds, self.language])
+                      self._regression_case, self.execution_backend, self.test_timeout_seconds, self.language,
+                      state.get("verification"), state.get("known_cases"), state.get("confirmed_discount")])
         cached = self._last_validation
         if cached and cached[0] == key:
             report = Path(cached[2]["report_path"])
@@ -2124,6 +2125,7 @@ class RepairToolbox:
                 finally:
                     self.close_mcp_client()
 
+        from code_repair.joint_review import joint_review
         return RepairServices(
             reproduce=reproduce_with_regression,
             collect_context=lambda state: self.collect_context_for_state(state, include_experience=False),
@@ -2134,7 +2136,7 @@ class RepairToolbox:
             save_case=self.save_repair_experience,
             record_rejection=self.record_rejection,
             restore_checkpoint=self.restore_workspace,
-            adversarial_review=lambda state: __import__("code_repair.adversarial_review", fromlist=["*"]).review_patch(state, self),
+            adversarial_review=lambda state: joint_review(state, self),
         )
 
     def call_model_tool(

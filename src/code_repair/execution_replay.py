@@ -75,6 +75,9 @@ def replay(task, directory):
             observations.append(deepcopy(event))
     # Only compare fields committed by nodes. Wall time/accounting are settled again by the worker.
     keys = ("status", "patch_hash", "diagnosis", "patch_diff", "validation", "attempt_count", "memory_saved")
+    if task["state"].get("verification"):
+        keys += ("verification", "verification_history", "known_cases", "required_probes",
+                 "confirmed_discount", "test_design", "original_candidate", "fixed_candidate")
     if steps:
         trace_state = safe_trace_data({key: task["state"].get(key) for key in keys})
         differences.extend({"field": key, "reason": "final_state_differs"}

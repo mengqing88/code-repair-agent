@@ -421,7 +421,10 @@ async function submitClarification() {
   if (!task.value || busy.value || !clarificationAnswer.value.trim()) return;
   busy.value = true; error.value = "";
   try {
-    const result = await clarifyTask(task.value.state.task_id, clarificationAnswer.value);
+    const history = task.value.state.verification_history;
+    const recheck = history?.at(-1)?.status === "incomplete" && !canClarifyAfterWorkerCrash.value
+      ? `${task.value.state.patch_hash}:${history.length}` : undefined;
+    const result = await clarifyTask(task.value.state.task_id, clarificationAnswer.value, recheck);
     clarificationAnswer.value = ""; showTask(result); startTaskStream(result.state.task_id);
   } catch (cause) { error.value = cause instanceof Error ? cause.message : "补充说明失败"; }
   finally { busy.value = false; }
@@ -597,6 +600,9 @@ onUnmounted(() => { generation++; clearTimeout(poll); closeTaskStream(); window.
           <div><dt>语言</dt><dd>{{ preparedTask.language }}</dd></div>
           <div v-if="preparedTask.revision && preparedTask.sourceType === 'git_repository'"><dt>固定版本</dt><dd class="mono">{{ preparedTask.revision }}</dd></div>
           <div><dt>测试命令</dt><dd class="mono">{{ preparedTask.testCommand || (preparedTask.language === 'python' ? `pytest ${preparedTask.testTarget || '.'}` : '未配置') }}</dd></div>
+          <div v-if="preparedTask.verification"><dt>联合验证</dt><dd>{{ preparedTask.verification.rule }}
+            <p v-for="(t,i) in preparedTask.verification.targets" :key="i" class="mono">{{ t.path }} / {{ t.function }} {{ t.via_http ? 'HTTP' : '' }}</p>
+          </dd></div>
           <div v-if="preparedTask.confirmedPlan"><dt>已确认计划</dt><dd class="mono">{{ preparedTask.confirmedPlan.plan_sha256 }}</dd></div>
         </dl>
         <div class="report-preview">
@@ -635,7 +641,9 @@ onUnmounted(() => { generation++; clearTimeout(poll); closeTaskStream(); window.
           <form v-if="(task.state.status === 'needs_input' && task.state.awaiting_node && task.state.awaiting_node !== 'tool_authorization' && !task.state.error_info?.outcome_unknown) || canClarifyAfterWorkerCrash" class="resolution-form" @submit.prevent="submitClarification">
             <label class="field"><span>补充说明</span><textarea v-model="clarificationAnswer" maxlength="4000" rows="3" :disabled="busy" :placeholder="canClarifyAfterWorkerCrash ? '补充触发条件、操作步骤或你希望继续核对的内容' : '填写触发输入、操作步骤或预期结果'" /></label>
             <p v-if="canClarifyAfterWorkerCrash" class="input-hint">本次中断只涉及只读调用，未发现待核对的外部写操作。提交后会从已保存的阶段继续执行。</p>
-            <button class="button primary" :disabled="busy || !clarificationAnswer.trim()">{{ busy ? '提交中…' : '补充并继续任务' }}</button>
+            <button v-if="task.state.verification_history?.at(-1)?.status === 'incomplete' && !canClarifyAfterWorkerCrash" type="button"
+              class="button primary" :disabled="busy" @click="clarificationAnswer = '复验'; submitClarification()">复验同一补丁</button>
+            <button v-else class="button primary" :disabled="busy || !clarificationAnswer.trim()">{{ busy ? '提交中…' : '补充并继续任务' }}</button>
           </form>
           <div v-if="task.pending_tool_authorizations?.length && task.state.awaiting_node === 'tool_authorization'" class="resolution-form">
             <strong>请审核本次外部写操作</strong>
