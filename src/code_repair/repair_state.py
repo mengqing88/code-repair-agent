@@ -189,6 +189,8 @@ class RepairState(TypedDict):
     # agent_messages：代理之间的结构化交接记录；不把自然语言对话作为调度协议。
     agent_messages: NotRequired[list[dict[str, object]]]
     experience_retrieval_pending: NotRequired[bool]
+    retrieval_profile: NotRequired[dict]
+    retrieval_failures: NotRequired[int]
     verification: NotRequired[dict]
     verification_history: NotRequired[list[dict]]
     recheck_requests: NotRequired[list[str]]

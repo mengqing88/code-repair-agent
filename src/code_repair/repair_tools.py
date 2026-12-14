@@ -859,35 +859,22 @@ def retrieve_repair_experience(
     limit: int = 5,
     outcome: Literal["accepted", "rejected"] = "accepted",
     filters: Mapping[str, object] | None = None,
+    selection=None,
 ) -> list[dict[str, object]]:
     """按结果类型和来源元数据单独查询，并整理模型需要的案例字段。"""
     if knowledge_base is None:
         raise RepairToolError("尚未配置修复经验知识库")
-    results = knowledge_base.search(query, limit=limit, outcome=outcome, filters=filters)
+    from code_repair.case_projection import case_excerpt
+    results = knowledge_base.search(query, limit=limit, outcome=outcome, filters=filters,
+                                    **({"selection": selection} if selection is not None else {}))
     normalized: list[dict[str, object]] = []
     for result in results:
         if not isinstance(result, Mapping):
             continue
         item = dict(result)
-        document = item.get("document")
-        if isinstance(document, str):
-            try:
-                document = json.loads(document)
-            except json.JSONDecodeError:
-                document = {}
-        conditions = document.get("applicable_conditions", []) if isinstance(document, Mapping) else []
+        item["document"] = case_excerpt(item.get("document"))
+        conditions = item["document"].get("applicable_conditions", [])
         item["applicable_conditions"] = conditions if isinstance(conditions, list) else []
-        # 向补丁模型提供修复要点及引用来源，限制历史日志占用上下文。
-        if isinstance(document, Mapping):
-            item["document"] = {
-                key: document.get(key) for key in (
-                    "original_report", "diagnosis", "patch_diff", "source", "applicable_conditions",
-                    "review_reason",
-                )
-            }
-            for key, maximum in (("original_report", 2000), ("diagnosis", 3000), ("patch_diff", 6000)):
-                if isinstance(item["document"].get(key), str):
-                    item["document"][key] = item["document"][key][:maximum]
         item["outcome"] = outcome
         if outcome == "accepted":
             item.update(decision="pending", matched_conditions=[], conflicts=[], unknowns=[])
@@ -1526,6 +1513,7 @@ class RepairToolbox:
         file_paths: Sequence[str] = (),
         *,
         filters: Mapping[str, object] | None = None,
+        selection=None,
     ) -> list[dict[str, object]]:
         """使用任务来源过滤条件检索指定类型的经验，可再按已读取文件收窄。"""
         effective_filters = dict(filters if filters is not None else self.retrieval_scope)
@@ -1540,6 +1528,7 @@ class RepairToolbox:
             effective_filters["file_paths"] = sorted(requested & current_paths) if current_paths else sorted(requested)
         return retrieve_repair_experience(
             query, knowledge_base=self.knowledge_base, limit=limit, outcome=outcome, filters=effective_filters,
+            selection=selection,
         )
 
     def _ensure_test_protection(self, remaining_seconds: float | None = None) -> None:
@@ -1717,8 +1706,27 @@ class RepairToolbox:
             source_scope = source.get("retrieval_scope", {})
             filters = {**self.retrieval_scope, **(source_scope if isinstance(source_scope, Mapping) else {})}
             query_text = "\n".join(query)[:10_000]
+            mode = getattr(self.knowledge_base, "mmr_mode", "baseline")
+            if mode == "on_failure" and state.get("retrieval_failures"):
+                mode = "feedback"
+            if mode in ("standard", "adaptive", "feedback"):
+                from code_repair.mmr import plan_for, feedback_query
+                positive = plan_for(state, mode, "accepted")
+                negative = plan_for(state, mode, "rejected")
+                if mode == "feedback" and positive.failures:
+                    query_text = feedback_query(query_text, state)
+                matches = self.retrieve_repair_experience(
+                    query_text, outcome="accepted", filters=filters, selection=positive)
+                failures = self.retrieve_repair_experience(
+                    query_text, outcome="rejected", filters=filters, selection=negative)
+                return {"case_matches": matches, "failure_matches": failures,
+                        "retrieval_profile": {"mode": mode, "accepted": positive.metrics,
+                                              "rejected": negative.metrics}}
             matches = self.retrieve_repair_experience(query_text, outcome="accepted", filters=filters)
             failures = self.retrieve_repair_experience(query_text, outcome="rejected", filters=filters)
+            if mode == "on_failure":
+                return {"case_matches": matches, "failure_matches": failures,
+                        "retrieval_profile": {"mode": mode, "accepted": len(matches), "rejected": len(failures)}}
         return {"case_matches": matches, "failure_matches": failures}
 
     def apply_patch_for_state(self, state: RepairState) -> None:

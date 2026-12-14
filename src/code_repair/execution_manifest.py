@@ -34,6 +34,7 @@ SETTING_NAMES = (
     "REPAIR_DOCKER_IMAGE", "REPAIR_DOCKER_IMAGES", "QDRANT_URL",
     "QDRANT_COLLECTION", "QDRANT_TIMEOUT_SECONDS", "CROSS_ENCODER_BACKEND",
     "CROSS_ENCODER_ONNX_PATH", "CROSS_ENCODER_PROVIDER", "CROSS_ENCODER_THREADS", "CROSS_ENCODER_CANDIDATES",
+    "REPAIR_MMR_MODE",
 )
 CREDENTIAL_NAMES = ("CHAT_API_KEY", "EMBEDDING_API_KEY", "API_KEY", "QDRANT_API_KEY", "REPAIR_COORDINATION_DB_URL")
 
@@ -90,6 +91,10 @@ def _settings_and_mcp():
     local = load_settings()
     effective = lambda name: (os.getenv(name) or local.get(name) or "").strip()
     values = {name: effective(name) for name in SETTING_NAMES}
+    from code_repair.mmr import MODES
+    values["REPAIR_MMR_MODE"] = values["REPAIR_MMR_MODE"].lower() or "on_failure"
+    if values["REPAIR_MMR_MODE"] not in (*MODES, "on_failure"):
+        raise Fault("invalid_mmr_mode", "REPAIR_MMR_MODE 无效", category="configuration")
     credentials = {name: {"ref": name, "present": bool(effective(name))} for name in CREDENTIAL_NAMES}
     path = Path(os.getenv("MCP_SERVERS_CONFIG") or PROJECT_ROOT / ".mcp.json").expanduser().resolve()
     payload = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {"servers": []}
@@ -313,6 +318,7 @@ def freeze(task, directory, request, knowledge):
                   "permissions": {"allowed_paths": task["config"]["allowed_paths"],
                                   "external_write": "per_action_human_authorization"}},
         "retrieval": {"engine": "sqlite_frozen_snapshot", "snapshot": snapshot.name,
+                      "mmr_mode": settings["values"]["REPAIR_MMR_MODE"],
                       "sha256": snapshot_hash, "embedding_model": settings["values"]["EMBEDDING_MODEL"],
                       "reranker": settings["values"]["CROSS_ENCODER_MODEL"],
                       "reranker_artifacts": reranker.artifact_identity() if reranker else {},
@@ -439,6 +445,7 @@ class SnapshotKnowledge:
         from code_repair.qdrant_store import configured_qdrant_index
         name = manifest["retrieval"]["reranker"]
         self.live = live
+        self.mmr_mode = manifest["retrieval"].get("mmr_mode", "baseline")
         self.path = (getattr(live, "path", None) or getattr(live, "regression_path", None)
                      or Path(directory) / "failure-regressions.sqlite3")
         with configuration_scope(manifest):
@@ -460,7 +467,7 @@ class SnapshotKnowledge:
             raise Fault("knowledge_namespace_missing", "冻结向量索引缺少隔离身份", category="validation")
         self.snapshot = KnowledgeBase(Path(directory) / manifest["retrieval"]["snapshot"],
             embedder=live.embedder, qdrant_index=index, reranker=reranker, index_namespace=namespace,
-            outcomes_separated=False)
+            outcomes_separated=False, mmr_mode=self.mmr_mode)
         self.regression_read_path = self.snapshot.path
 
     def search(self, *args, **kwargs):

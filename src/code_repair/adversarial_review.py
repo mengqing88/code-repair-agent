@@ -205,7 +205,10 @@ def _review_patch(state, toolbox, model_call=None):
                                             validation=state.get("validation"),
                                             execution_backend=getattr(toolbox, "execution_backend", None)),
                 "patch_hash": state["patch_hash"], "reviewer_version": 1}
+    from code_repair.mmr import review_hints
+    hints = review_hints(state)
     data = protect_input({"report": state["original_report"], "patch": patch,
+                          **({"historical_risk_topics_only": hints} if hints else {}),
                           "sources": sources, "validation": state.get("validation"),
                           **({"verification": state["verification"],
                               "confirmed_discount": state.get("confirmed_discount")}
@@ -240,7 +243,7 @@ def _review_patch(state, toolbox, model_call=None):
                 raise ValueError("只有 fail 结论可以附带可执行探针")
     identity = digest([state.get("task_id"), state["patch_hash"], toolbox.checkpoint_revision,
                        sources, state["original_report"], state.get("verification"), state.get("confirmed_discount"),
-                       active_manifest(), getattr(toolbox, "execution_backend", None)])
+                       active_manifest(), getattr(toolbox, "execution_backend", None), *hints])
     parsed, usage = _review_checks(state, sources, prompt, model_call or ask_model_with_usage, validate, identity)
     checks, probes = classify_checks(parsed["checks"], runner=_probe_runner(state, toolbox))
     blocking = blocking_findings(checks)

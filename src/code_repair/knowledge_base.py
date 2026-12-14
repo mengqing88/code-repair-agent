@@ -571,6 +571,7 @@ class KnowledgeBase:
     # 冻结快照使用固定索引身份，不能跟随每次查询的临时复制路径变化。
     index_namespace: str | None = None
     outcomes_separated: bool = True
+    mmr_mode: str = "baseline"
 
     @property
     def rejection_path(self) -> Path:
@@ -1139,6 +1140,7 @@ class KnowledgeBase:
         filters: Mapping[str, object] | None = None,
         strategy: Literal["hybrid", "keyword", "vector"] = "hybrid",
         rerank: bool = True,
+        selection=None,
     ) -> list[dict[str, object]]:
         """按结果类型和严格元数据过滤分别执行 BM25/向量召回。"""
         if not isinstance(query, str) or not query.strip():
@@ -1339,8 +1341,11 @@ class KnowledgeBase:
                     item["score"] = float(item["keyword_score"])
         results.sort(key=lambda item: float(item["score"]), reverse=True)
         results = collapse_semantic_duplicates(results, stored_vectors)
+        use_mmr = strategy == "hybrid" and (
+            selection.mode != "baseline" if selection is not None else self.mmr_mode not in ("baseline", "on_failure"))
         if rerank and self.reranker is not None and results:
-            rerank_count = getattr(self.reranker, "candidate_count", 0) or max(5, min(10, max(limit, 5)))
+            default_window = 10 if use_mmr else max(5, min(10, limit))
+            rerank_count = getattr(self.reranker, "candidate_count", 0) or default_window
             rerank_candidates = results[:rerank_count]
             try:
                 rerank_texts = [str(item["_rerank_text"]) for item in rerank_candidates]
@@ -1373,6 +1378,11 @@ class KnowledgeBase:
                 trace("knowledge.rerank", "degraded", fault=error, decision="keep_initial_ranking")
                 if current() and "Cross-Encoder 不可用，本次保留初始检索排序" not in current().warnings:
                     current().warnings.append("Cross-Encoder 不可用，本次保留初始检索排序")
+        if use_mmr and results:
+            from code_repair.mmr import Selection, select
+            policy = selection or Selection(self.mmr_mode, role="review" if outcome == "rejected" else "repair")
+            results = select(results, stored_vectors, limit, policy)
+            trace("knowledge.mmr", "completed", details={**policy.metrics, "outcome": outcome})
         for item in results:
             item.pop("_rerank_text", None)
         return results[:limit]
