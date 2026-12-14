@@ -243,7 +243,12 @@ class RetrieveArguments(Contract):
         return value
 
 
+class MemoryQuery(Contract):
+    query: str = Field(min_length=1, max_length=240)
+
+
 TOOL_ARGUMENTS = {
+    "search_memory": MemoryQuery,
     "read_code": ReadArguments,
     "search_code": SearchArguments,
     "retrieve_repair_experience": RetrieveArguments,

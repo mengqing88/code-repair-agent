@@ -347,6 +347,9 @@ function submit() {
       <span class="field-note">必填</span>
     </div>
     <div class="field">
+      <label class="field"><span>记忆项目名（可选）</span>
+        <input v-model="draft.memoryProject" maxlength="64" placeholder="与长期记忆中的项目名一致，留空只使用通用记忆" />
+      </label>
       <label for="error-report" class="visually-hidden">错误报告</label>
       <textarea
         id="error-report"

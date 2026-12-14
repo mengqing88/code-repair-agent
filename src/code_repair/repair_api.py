@@ -39,7 +39,8 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, model_validator
 import hmac
 from code_repair.user_accounts import UserAccounts, SESSION_COOKIE, SESSION_SECONDS, csrf_token
-from code_repair.personal_memory import PersonalMemory, MemoryInput, memory_scope
+from code_repair.personal_memory import PersonalMemory, MemoryInput, memory_scope, PROJECT_PATTERN
+from code_repair.procedure_memory import Strategies, LearnInput, Decision as StrategyDecision
 from code_repair.conversation_memory import Conversations, ChatInput, CandidateInput, conversation_lock
 from code_repair.task_lifecycle import transition_scope
 from code_repair.verification import VerificationPlan
@@ -176,6 +177,7 @@ class ConventionInput(BaseModel):
 
 
 class TaskInput(BaseModel):
+    memory_project: str = Field(default="", pattern=PROJECT_PATTERN)
     verification: VerificationPlan | None = None
     model_config = ConfigDict(extra="forbid")
     source_type: Literal["code_file", "python_file", "git_repository", "pasted_code", "directory", "zip_archive"]
@@ -255,6 +257,8 @@ class TaskInput(BaseModel):
 
     def persisted_input(self):
         result = self.model_dump(exclude={"project_files", "archive_base64"})
+        if not self.memory_project:
+            result.pop("memory_project", None)
         if self.verification is None:
             result.pop("verification", None)
         if self.project_files is not None:
@@ -1116,6 +1120,9 @@ class RepairRunner:
                 raise failure
             raise fault from failure
 
+    def strategies(self, user_id):
+        return Strategies(self.personal_memory(user_id), self.store, user_id)
+
     def personal_memory(self, user_id):
         self.accounts.knowledge_path(user_id)  # Validate the authoritative user identity before building paths.
         return PersonalMemory(self.store.root / "users" / user_id / "personal_memory.sqlite3")
@@ -1455,7 +1462,10 @@ class RepairRunner:
                        "effect_keys": {name: uuid4().hex for name in ("apply_patch", "save_case", "reject_patch")},
                        "principal": user_id or "local-user",
                        "knowledge_path": str(self.accounts.knowledge_path(user_id) if user_id else self.knowledge.path),
-                       **({"user_memory_snapshot": self.personal_memory(user_id).list()} if user_id else {}),
+                       **({"memory_project": request.memory_project,
+                           "user_memory_snapshot": self.strategies(user_id).snapshot(
+                               request.memory_project, request.error_report, source.get("language", request.language),
+                               state.get("verification"))} if user_id else {}),
                        "source_fingerprint": source_fingerprint(source, source_root),
                        **({"project_conventions": convention_snapshot} if convention_snapshot else {}),
                        "allowed_paths": [source_path.name] if request.source_type in ("python_file", "code_file") else
@@ -1802,7 +1812,9 @@ class RepairRunner:
                     config.pop("confirmed_plan", None)
                     config.update(principal=principal,
                                   knowledge_path=str(self.accounts.knowledge_path(principal)),
-                                  user_memory_snapshot=self.personal_memory(principal).list())
+                                  user_memory_snapshot=self.strategies(principal).snapshot(
+                                      config.get("memory_project", ""), state["original_report"],
+                                      config["language"], state.get("verification")))
                     if state["source"]["type"] in ("code_file", "python_file"):
                         state["source"]["path"] = str(workspace / Path(state["source"]["path"]).name)
                     elif state["source"]["type"] == "directory":
@@ -1883,6 +1895,7 @@ class RepairRunner:
             manifest = verify_execution_manifest(task, workspace.parent)
             knowledge = SnapshotKnowledge(knowledge, workspace.parent, manifest)
         toolbox = RepairToolbox(
+            frozen_notes=tuple(config.get("user_memory_snapshot", ())),
             workspace_root=workspace, source_root=Path(config["source_root"]),
             allowed_paths=tuple(config["allowed_paths"]), test_targets=tuple(config["test_targets"]),
             test_command=tuple(config.get("test_command", ())) or None,
@@ -2715,6 +2728,22 @@ def create_app(data_root: Path | None = None):
         response.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="strict")
         return response
 
+    @app.get("/api/memory-strategies")
+    def strategies(request: Request):
+        return {"strategies": runner.strategies(request.state.user["id"]).list()}
+
+    @app.post("/api/memory-strategies")
+    def learn_strategy(value: LearnInput, request: Request):
+        manager = runner.strategies(request.state.user["id"])
+        manager.learn(value.tasks)
+        return {"strategies": manager.list()}
+
+    @app.post("/api/memory-strategies/{version}")
+    def review_strategy(version: int, value: StrategyDecision, request: Request):
+        manager = runner.strategies(request.state.user["id"])
+        manager.decide(version, value)
+        return {"strategies": manager.list()}
+
     @app.get("/api/memories")
     def memories(request: Request):
         return {"memories": runner.personal_memory(request.state.user["id"]).list()}
@@ -2727,8 +2756,8 @@ def create_app(data_root: Path | None = None):
         return {"conversations": chats(request).list()}
 
     @app.post("/api/conversations", status_code=201)
-    def create_conversation(request: Request):
-        return chats(request).create()
+    def create_conversation(request: Request, project: str = Query(default="", pattern=PROJECT_PATTERN)):
+        return chats(request).create(project)
 
     @app.get("/api/conversations/{conversation_id}")
     def get_conversation(conversation_id: str, request: Request):

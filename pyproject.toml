@@ -39,6 +39,7 @@ dependencies = [
 [project.optional-dependencies]
 # dev：开发依赖组，通过 pip install -e ".[dev]" 安装 pytest。
 dev = ["pytest", "httpx>=0.27,<1.0"]
+memory = ["mem0ai==1.0.10"]
 # rerank：可选的本地 Cross-Encoder 模型运行依赖；模型权重按 CROSS_ENCODER_MODEL 配置加载。
 rerank = ["sentence-transformers>=3.0,<6.0"]
 # Windows 使用 DirectML；其他系统选择 ONNX CPU。不要在同一环境混装两种 ORT wheel。

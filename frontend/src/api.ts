@@ -2,10 +2,12 @@ import type { RepairPlan, RepairTask, ReviewRecord, TaskDraft, StructuredError, 
 import { captureClientError } from "./diagnostics";
 export interface User { id: string; username: string }
 export interface Session { user: User; csrf_token: string }
-export interface PersonalMemory { id: string; kind: "preference" | "coding_rule"; content: string; updated_at: number; source_conversation?: string | null; extracted_at?: number | null }
+export interface MemorySettings { project?: string; topic?: string; importance?: number; expires_at?: number | null }
+export interface Strategy { version: number; project: string; status: string; evidence: string; language: string; rule: string; content: string; tasks: string[]; holdout: string; checks: number; matched: number; wins: number; uses: number }
+export interface PersonalMemory extends MemorySettings { id: string; kind: "preference" | "coding_rule"; content: string; updated_at: number; source_conversation?: string | null; extracted_at?: number | null }
 export interface ChatMessage { id: string; role: "user" | "assistant"; content: string; request_id: string; status: string }
-export interface MemoryCandidate { id: string; kind: PersonalMemory["kind"]; content: string; extracted_at: number }
-export interface Conversation { id: string; title: string; summary: string; messages: ChatMessage[]; candidates: MemoryCandidate[] }
+export interface MemoryCandidate { tool?: string; previous_content?: string; id: string; kind: PersonalMemory["kind"]; content: string; extracted_at: number }
+export interface Conversation { project?: string; id: string; title: string; summary: string; messages: ChatMessage[]; candidates: MemoryCandidate[] }
 export interface KnowledgeCandidate {
   id: string; content_hash: string; status: string; source: string; record: Record<string, unknown>; error: string | null;
   audit: Array<{ event: string; actor: string; details: Record<string, unknown> }>;
@@ -80,6 +82,7 @@ export function taskPayload(draft: TaskDraft) {
     language: draft.language, test_command: draft.testCommand, reproduce_command: draft.reproduceCommand,
     regression_command: draft.regressionCommand || "",
     ...(draft.verification ? { verification: draft.verification } : {}),
+    ...(draft.memoryProject?.trim() ? { memory_project: draft.memoryProject.trim() } : {}),
     error_report: draft.errorReport, test_target: draft.testTarget,
     ...(draft.confirmedPlan ? { confirmed_plan: draft.confirmedPlan } : {}),
   };
@@ -168,9 +171,12 @@ export const authenticate = (mode: "login" | "register", username: string, passw
   request<Session>(`/api/auth/${mode}`, { username, password }, undefined, validSession);
 export const logout = () => request<{ ok: boolean }>("/api/auth/logout", {}, undefined, value => value?.ok === true);
 export const getMemories = () => request<{ memories: PersonalMemory[] }>("/api/memories", undefined, undefined, validMemories);
-export const saveMemory = (kind: PersonalMemory["kind"], content: string, id?: string) =>
+export const strategies = (body?: object, version?: number) =>
+  request<{strategies: Strategy[]}>(`/api/memory-strategies${version ? "/" + version : ""}`,
+    body, undefined, value => Array.isArray(value?.strategies), undefined, 120000);
+export const saveMemory = (kind: PersonalMemory["kind"], content: string, id?: string, settings: MemorySettings = {}) =>
   request<{ memories: PersonalMemory[] }>(`/api/memories${id ? `/${encodeURIComponent(id)}` : ""}`,
-    { kind, content }, undefined, validMemories, id ? "PUT" : "POST");
+    { kind, content, ...settings }, undefined, validMemories, id ? "PUT" : "POST");
 export const removeMemory = (id: string) => request<{ memories: PersonalMemory[] }>(`/api/memories/${encodeURIComponent(id)}`,
   undefined, undefined, validMemories, "DELETE");
 export const memoryStats = () => request<{ total: number }>("/api/knowledge/stats", undefined, undefined, value => Number.isInteger(value?.total));
@@ -185,7 +191,10 @@ export const reviewKnowledgeCandidate = (candidate: KnowledgeCandidate, decision
     { decision, reason, content_hash: candidate.content_hash }, undefined, validKnowledgeCandidate, undefined, 130_000);
 const validConversation = (value: any) => /^[a-f0-9]{32}$/.test(value?.id || "") && typeof value.summary === "string" && Array.isArray(value.messages) && Array.isArray(value.candidates);
 export const listConversations = () => request<{ conversations: Array<Pick<Conversation, "id" | "title" | "summary">> }>("/api/conversations", undefined, undefined, value => Array.isArray(value?.conversations));
-export const createConversation = () => request<Conversation>("/api/conversations", {}, undefined, validConversation);
+export const createConversation = (project = "") => request<Conversation>(project ? "/api/conversations?project=" + encodeURIComponent(project) : "/api/conversations", {}, undefined, validConversation);
 export const getConversation = (id: string) => request<Conversation>(`/api/conversations/${encodeURIComponent(id)}`, undefined, undefined, validConversation);
 export const sendChat = (id: string, content: string, request_id: string) => request<Conversation>(`/api/conversations/${encodeURIComponent(id)}/messages`, { content, request_id }, undefined, validConversation, undefined, 180_000);
-export const decideCandidate = (id: string, candidate: MemoryCandidate, accept: boolean) => request<Conversation>(`/api/conversations/${encodeURIComponent(id)}/candidates/${encodeURIComponent(candidate.id)}/${accept ? "accept" : "reject"}`, accept ? { kind: candidate.kind, content: candidate.content } : {}, undefined, validConversation);
+export const decideCandidate = (id: string, candidate: MemoryCandidate, accept: boolean) => request<Conversation>(
+  `/api/conversations/${encodeURIComponent(id)}/candidates/${encodeURIComponent(candidate.id)}/${accept ? "accept" : "reject"}`,
+  accept ? { kind: candidate.kind, content: candidate.content, tool: candidate.tool || "propose_memory" } : {},
+  undefined, validConversation);

@@ -1319,6 +1319,7 @@ def run_tests(
 
 
 TOOL_DESCRIPTIONS = {
+    "search_memory": "按查询重排当前任务已冻结的用户、项目记忆和审核策略，仅作参考。",
     "read_code": "读取工作区内指定的 UTF-8 代码文件；需要原文时可提供 start_line/end_line 读取不超过 300 行。",
     "search_code": "在工作区中搜索文本并返回文件、行号、列号和匹配行。",
     "retrieve_repair_experience": "按 outcome 分开检索已验收案例或被拒绝的失败经验，并可按已读取文件路径缩小范围。",
@@ -1356,9 +1357,10 @@ class RepairToolbox:
     task_id: str | None = None
     principal: str = "local-user"
     permitted_model_tools: tuple[str, ...] = (
-        "read_code", "search_code", "retrieve_repair_experience",
+        "read_code", "search_code", "retrieve_repair_experience", "search_memory",
     )
     mcp_client: MCPToolClient | None = field(default=None, repr=False)
+    frozen_notes: tuple[dict, ...] = field(default=(), repr=False)
     protected_test_hashes: dict[str, str] = field(default_factory=dict, init=False, repr=False)
     _regression_case: dict[str, object] | None = field(default=None, init=False, repr=False)
     _last_validation: tuple[str, str, dict] | None = field(default=None, init=False, repr=False)
@@ -1366,6 +1368,8 @@ class RepairToolbox:
 
     def __post_init__(self):
         from code_repair.language_support import normalize_language
+        if not self.frozen_notes:
+            self.permitted_model_tools = tuple(n for n in self.permitted_model_tools if n != "search_memory")
         language = normalize_language(self.language)
         if language not in {"auto", "text"}:
             self.retrieval_scope = {**self.retrieval_scope, "language": language}
@@ -2180,6 +2184,9 @@ class RepairToolbox:
             raise
         raise_for(decide(context))
         trace(name, "authorized", parameters=arguments, decision="server_allowlist")
+        if name == "search_memory":
+            from code_repair.memory_search import search_memory
+            return search_memory(self.frozen_notes, arguments["query"], backend="lexical", limit=3)[0]
         if name == "read_code":
             return self.read_code(arguments["path"], start_line=arguments.get("start_line"),
                                   end_line=arguments.get("end_line"))  # type: ignore[arg-type]

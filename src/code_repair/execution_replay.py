@@ -43,7 +43,7 @@ def evidence(task, directory):
                       for event in records], "artifacts": artifacts}
 
 
-def replay(task, directory):
+def replay(task, directory, *, persist=True):
     """Rehydrate committed node states and recompute routes, without performing any actions."""
     from code_repair.repair_workflow import NODES, next_node_after
     manifest = verify(task, directory)
@@ -111,5 +111,6 @@ def replay(task, directory):
               "steps": steps, "observations": observations, "state": state, "differences": differences,
               "external_calls": 0, "evidence": evidence(task, directory),
               "limitations": "新记录重执行节点编排代码，服务结果、时钟和消息ID来自记录；不重跑模型或工具内部逻辑；旧任务仅状态回放，脱敏记录不能完整回放"}
-    write_once(Path(directory) / "replays" / f"{identifier}.json", result)
+    if persist:
+        write_once(Path(directory) / "replays" / f"{identifier}.json", result)
     return result

@@ -45,7 +45,7 @@ ROLE_POLICIES: dict[AgentRole, AgentPolicy] = {
     AgentRole.EXPERIENCE_RETRIEVER: AgentPolicy("经验检索代理", frozenset({"retrieve_repair_experience"})),
     AgentRole.PATCHER: AgentPolicy(
         "补丁代理",
-        frozenset({"read_code", "search_code", "retrieve_repair_experience"}),
+        frozenset({"read_code", "search_code", "retrieve_repair_experience", "search_memory"}),
     ),
     AgentRole.VALIDATOR: AgentPolicy("验证代理", frozenset({"read_code"})),
     AgentRole.REVIEWER: AgentPolicy("对抗审查代理", frozenset({"read_code", "search_code"})),

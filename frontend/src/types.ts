@@ -37,6 +37,7 @@ export interface TaskDraft {
   fileContent: string | null;
   projectFiles?: ProjectFileInput[] | null;
   archiveBase64?: string | null;
+  memoryProject?: string;
   errorReport: string;
   errorReportFileName?: string | null;
   testTarget: string;
