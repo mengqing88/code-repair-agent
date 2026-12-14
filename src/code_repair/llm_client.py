@@ -105,14 +105,16 @@ def limit_request_budget(request, settings, *, force_compaction=False, optional_
     if context is None:
         return request
     input_ceiling, estimation_method = estimate(request, framing_tokens=512)
-    used_tokens = context.tokens
+    used_tokens = context.tokens + context.held("held_tokens")
     remaining_tokens = (None if context.max_tokens is None else max(0, context.max_tokens - used_tokens))
     output_limit = window_output_limit
     limiting_kind = "tokens"
     if context.max_tokens is not None:
-        output_limit = min(output_limit, context.max_tokens - context.tokens - input_ceiling)
+        output_limit = min(output_limit, context.max_tokens - used_tokens - input_ceiling)
     if context.max_cost is not None:
-        available = context.max_cost - context.cost
+        available = context.max_cost - context.cost - context.held("held_yuan")
+        if context.held("held_yuan") and available <= 0:
+            raise Fault("cost_budget_exceeded", "用量待核对，费用已预留", category="budget")
         input_cost = _estimate_cost_yuan(settings, input_ceiling, 0)
         output_unit = _estimate_cost_yuan(settings, 0, 1000)
         if input_cost is not None and output_unit is not None:
@@ -175,6 +177,11 @@ def _send_context_request(client, request, settings, recovery, *, timeout=60.0, 
             raise Fault("deadline_exceeded", "本次模型请求时间预算已耗尽，未继续发送", category="budget")
         remaining = bounded_timeout(min(request_remaining, timeout))
         recovery["offered_tools"] = tuple(tool["name"] for tool in prepared.get("tools", ()))
+        context = current()
+        if context:
+            ceiling, _ = _estimate_input_tokens(wire, framing_tokens=512)
+            limit = prepared["max_output_tokens"]
+            context.start_wire(ceiling + limit, _estimate_cost_yuan(settings, ceiling, limit))
         try:
             options = {"timeout": remaining} if recovery["forced"] or current_stage() else {}
             if api_style(settings) == "chat_completions":
@@ -183,6 +190,8 @@ def _send_context_request(client, request, settings, recovery, *, timeout=60.0, 
         except APIStatusError as error:
             if not _is_context_rejection(error):
                 raise
+            if context:
+                context.finish_wire("rejected", error="context_window_exceeded")
             trace("model.context", "provider_rejected", decision="stop" if recovery["forced"] else "compact_once")
             if recovery["forced"]:
                 raise Fault("context_window_exceeded", "压缩后模型仍拒绝上下文，已停止；没有重新执行工具",
@@ -196,9 +205,10 @@ def check_embedding_budget(request, rate):
         return
     context.check()
     ceiling, method = _estimate_input_tokens(request, framing_tokens=128)
-    if context.max_tokens is not None and ceiling > context.max_tokens - context.tokens:
+    if context.max_tokens is not None and ceiling > context.max_tokens - context.tokens - context.held("held_tokens"):
         raise Fault("token_budget_exceeded", "剩余 Token 不足以覆盖向量输入估算，未发送请求", category="budget")
-    if context.max_cost is not None and rate is not None and ceiling * rate / 1000 > context.max_cost - context.cost:
+    if context.max_cost is not None and ((rate is None and context.held("held_yuan")) or
+            (rate is not None and ceiling * rate / 1000 > context.max_cost - context.cost - context.held("held_yuan"))):
         raise Fault("cost_budget_exceeded", "剩余费用不足以覆盖向量输入估算，未发送请求", category="budget")
     trace("embedding.budget", "limited", details={"estimation_method": method,
         "input_token_estimate": ceiling, "used_tokens": context.tokens,
@@ -320,7 +330,15 @@ def _response_usage(response, settings):
     uncached_cost = _estimate_cost_yuan(settings, input_tokens, output_tokens) if usage_complete else None
     cost = (_estimate_cost_yuan(settings, input_tokens, output_tokens, cached_tokens=cached_tokens)
             if usage_complete and cached_tokens else uncached_cost)
-    charge_usage(total_tokens, cost, usage_complete=usage_complete)
+    issue = ("missing_split" if reported_input is None or reported_output is None else
+             "total_mismatch" if not usage_complete else "empty_usage" if not total_tokens else None)
+    charge_usage(total_tokens, cost, usage_complete=usage_complete, receipt={
+        "finish_reason": getattr(response, "finish_reason", None), "usage_issue": issue,
+        "adapter_error": response.adapter_error[0] if getattr(response, "adapter_error", None) else None,
+        "status": getattr(response, "status", None), "input": reported_input,
+        "output": reported_output, "reported_total": reported_total,
+        "price_known": cost is not None,
+    })
     trace("model.response", "observed", details={
         **{name: getattr(response, name, None) for name in ("id", "model", "system_fingerprint", "status")},
         "input_tokens": reported_input,

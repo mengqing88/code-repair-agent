@@ -49,9 +49,19 @@ class VerificationPlan(BaseModel):
     example: list[int] = Field(default_factory=list, max_length=100)
     service: Target | None = None
     simplify: bool = True
+    compile_typescript: bool = False
+    node_tests: list[str] = Field(default_factory=list, max_length=8)
 
     @model_validator(mode="after")
     def valid(self):
+        if self.compile_typescript and not any(t.language == "typescript" for t in self.targets):
+            raise ValueError("编译需要 TypeScript 入口")
+        for name in self.node_tests:
+            path = PurePosixPath(name)
+            if (path.is_absolute() or str(path) != name or any(part.startswith((".", "-")) for part in path.parts)
+                    or not name.endswith((".test.js", ".test.mjs", ".test.cjs", ".test.ts"))
+                    or "\\" in name or ":" in name or len(name) > 240):
+                raise ValueError("Node 测试需使用仓库内的 .test.js / .test.ts 文件")
         if self.lower >= self.upper:
             raise ValueError("下界必须小于上界")
         if len({(t.path, t.function, t.via_http) for t in self.targets}) != len(self.targets):
@@ -120,6 +130,8 @@ def fresh_cases(plan, seed, excluded, focus="wide"):
             args = [(plan.lower - value, rng.randint(plan.lower, plan.upper), plan.upper + value)[index % 3]]
         else:
             args = [[value * 10 + 5, rng.randrange(100) * 10 + 5, index % 10]]
+            if index == 0 and focus == "near":
+                args = [[15, 15]]
         if digest(args) not in seen:
             cases.append(args)
             seen.add(digest(args))

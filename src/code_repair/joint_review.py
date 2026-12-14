@@ -9,7 +9,7 @@ from time import monotonic
 from code_repair.patch_correction import split_patch, CorrectionRejected
 from code_repair.resilience import digest
 from code_repair.verification import VerificationPlan, public_cases, design_cases, fresh_cases, smaller_order
-from code_repair.verification_runner import check_batch
+from code_repair.verification_runner import check_batch, module_checks
 
 
 def diagnostic_variants(patch, targets):
@@ -73,7 +73,8 @@ def list_limited(variants):
         return []
 
 
-def verify_candidate(state, toolbox, call):
+def verify_candidate(state, toolbox, call, *, independent=True, seed_key=None):
+    from code_repair.runtime_config import active_manifest
     plan = VerificationPlan.model_validate(state["verification"])
     if plan.rule == "ask_discount":
         plan.rule = state["confirmed_discount"]
@@ -81,15 +82,21 @@ def verify_candidate(state, toolbox, call):
     known = list(state.get("known_cases", []))
     inputs = public_cases(plan) + known
     deadline = monotonic() + min(120, state["remaining_budget"]["seconds"])
-    report = {"task_id": state["task_id"], "backend": toolbox.execution_backend, "version": 1,
+    report = {"task_id": state["task_id"], "backend": toolbox.execution_backend, "version": 2,
+              "environment": digest(active_manifest() or {"backend": toolbox.execution_backend}),
               "patch_hash": state["patch_hash"], "contract": digest(plan.model_dump()),
               "baseline": toolbox.checkpoint_revision, "rule": plan.rule, "known_cases": known}
     root = toolbox.workspace_root
+    report["modules"] = module_checks(toolbox, root, plan, deadline)
     check = check_batch(toolbox, root, plan, inputs, deadline)
     report["regression"] = check
     report["size"] = patch_size(state["patch_diff"])
     usage = {}
-    if check["status"] == "passed":
+    if any(row["status"] != "passed" for row in report["modules"]):
+        report["status"] = "failed" if any(r["status"] == "failed" for r in report["modules"]) else "incomplete"
+        report["reason"] = "module_check"
+        return report, usage
+    if check["status"] == "passed" and independent:
         design = state.get("test_design")
         if not design:
             design, usage = design_cases(state, plan, call)
@@ -97,7 +104,7 @@ def verify_candidate(state, toolbox, call):
         # Only digests and released failures survive.
         excluded = {h for item in history for h in item.get("input_hashes", [])}
         # Derived per task and completed round, so recovery repeats the uncommitted round.
-        seed = digest([state["task_id"], report["contract"], len(history), report["version"]])
+        seed = digest([seed_key or state["task_id"], report["contract"], len(history), report["version"]])
         batch = fresh_cases(plan, seed, inputs, design["focus"])
         batch = [args for args in batch if digest(args) not in excluded]
         report["input_hashes"] = [digest(args) for args in batch]
@@ -110,6 +117,25 @@ def verify_candidate(state, toolbox, call):
     failure = check.get("failure")
     if failure:
         args = failure["args"]
+        identity = digest([report["contract"], failure["path"], failure["function"], failure["http"], args])
+        first = next((old for old in history if old.get("violation", {}).get("id") == identity), None)
+        report["violation"] = {"id": identity, "source": "independent" if "independent" in report else "regression",
+                               "first_patch": (first or report)["patch_hash"], "repeated": bool(first),
+                               "expected_by": plan.rule, **failure}
+        if monotonic() + 2 < deadline:
+            from code_repair.repair_tools import create_checkpoint_workspace, RepairToolError
+            try:
+                with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
+                    base = Path(tmp) / "baseline"
+                    create_checkpoint_workspace(root, base, revision=toolbox.checkpoint_revision)
+                    target = next(t for t in plan.targets if (t.path, t.function, t.via_http) ==
+                                  (failure["path"], failure["function"], failure["http"]))
+                    prior = check_batch(toolbox, base, plan.model_copy(update={"targets": [target]}), [args], deadline)
+                    report["violation"]["baseline"] = prior["status"]
+                    if prior["failure"]:
+                        report["violation"]["baseline_actual"] = prior["failure"]["actual"]
+            except (OSError, ValueError, RepairToolError):
+                report["violation"]["baseline"] = "unavailable"
         if args not in known:
             known.append(args)
         if isinstance(args[0], list) and len(args[0]) > 2:
@@ -140,19 +166,30 @@ def patch_size(patch):
             "removed": sum(row.startswith("-") for row in lines)}
 
 
-def matches_candidate(state, report):
+def matches_candidate(state, report, *, environment=None, baseline=None):
     if not report or report.get("status") != "passed" or report.get("task_id") != state["task_id"]:
         return False
     plan = VerificationPlan.model_validate(state["verification"])
     if plan.rule == "ask_discount":
         plan.rule = state.get("confirmed_discount", "ask_discount")
+    review = state.get("adversarial_review") or {}
     return (report.get("contract") == digest(plan.model_dump())
+            and (not review or report.get("review_digest") == digest(review.get("checks", [])))
+            and report.get("version") == 2
+            and len(report.get("modules", [])) == int(plan.compile_typescript) + bool(plan.node_tests)
+            and all(r["status"] == "passed" for r in report.get("modules", []))
+            and (environment is None or report.get("environment") == environment)
+            and (baseline is None or report.get("baseline") == baseline)
+            and report.get("known_cases") == state.get("known_cases", [])
+            and all([(t.get("path"), t.get("function"), t.get("http")) for t in report.get(key, {}).get("targets", [])
+                     if t.get("status") == "passed"] == [(t.path, t.function, t.via_http) for t in plan.targets]
+                    for key in ("regression", "independent"))
             and report.get("patch_hash") == state.get("patch_hash")
             and report.get("patch_hash") == hashlib.sha256((state.get("patch_diff") or "").encode()).hexdigest()
             and all((report.get(key) or {}).get("status") == "passed" for key in ("regression", "independent")))
 
 
-def joint_review(state, toolbox, call=None):
+def joint_review(state, toolbox, call=None, *, independent=True, seed_key=None):
     from code_repair.adversarial_review import review_patch, _probe_runner
     from code_repair.llm_client import ask_model_with_usage
     from code_repair.resilience import trace
@@ -165,6 +202,11 @@ def joint_review(state, toolbox, call=None):
             probes.append(item["probe"])
     result["required_probes"] = probes
     if not result["approved"]:
+        checks = result.get("checks", [])
+        if checks and not any((c.get("evidence") or {}).get("kind") in {"executed", "static"} for c in checks):
+            result["joint"] = {"status": "incomplete", "reason": "unconfirmed_review",
+                               "rule": state["verification"]["rule"], "patch_hash": state["patch_hash"],
+                               "known_cases": state.get("known_cases", [])}
         return result
     receipts = []
     runner = _probe_runner(state, toolbox)
@@ -179,7 +221,9 @@ def joint_review(state, toolbox, call=None):
                                  "patch_hash": state["patch_hash"], "known_cases": state.get("known_cases", []),
                                  "probes": receipts})
             return result
-    report, usage = verify_candidate(state, toolbox, call or ask_model_with_usage)
+    report, usage = verify_candidate(state, toolbox, call or ask_model_with_usage,
+                                     independent=independent, seed_key=seed_key)
+    report["review_digest"] = digest(result.get("checks", []))
     report["probes"] = receipts
     trace("validation.check", "recorded", details={"stage": "joint", "patch_hash": state["patch_hash"],
           "status": report["status"], "contract": report["contract"],

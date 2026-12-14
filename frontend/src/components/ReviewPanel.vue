@@ -9,8 +9,19 @@ const rejecting = ref(false);
 const reason = ref("");
 const error = ref("");
 const latest = computed(() => props.task.state.verification_history?.at(-1));
+const accounting = computed(() => props.task.state.accounting);
+const meterIssues: Record<string, string> = {missing_split: "缺少分项", total_mismatch: "总数不符", empty_usage: "用量为空"};
+const lastFailure = computed(() => [...(props.task.state.verification_history ?? [])].reverse().find(r => r.violation)?.violation);
+const nextStep = computed(() => {
+  if (props.task.review) return "已提交人工决定";
+  if (props.task.state.status === "budget_exceeded" && latest.value?.status === "incomplete") return "核对预算，追加后复验原候选";
+  if (latest.value?.status === "incomplete") return props.task.state.question || "补齐验证条件后复验";
+  if (latest.value?.status === "passed" && props.task.state.status === "reviewable") return "核对差异，等待人工审核";
+  if (props.task.state.status === "failed" || props.task.state.status === "budget_exceeded") return "已停止，查看失败原因";
+  return "等待当前轮次完成";
+});
 const verified = computed(() => props.task.state.validation?.passed && (!props.task.state.verification ||
-  (latest.value?.patch_hash === props.task.state.patch_hash && latest.value?.status === "passed")));
+  (latest.value?.version === 2 && latest.value?.patch_hash === props.task.state.patch_hash && latest.value?.status === "passed")));
 const labels: Record<string, string> = {
   passed: "通过", failed: "发现反例", incomplete: "部分验证", unavailable: "无法运行", timeout: "超时"
 };
@@ -39,11 +50,26 @@ function downloadPatch() {
       <div><span class="eyebrow">人工审核</span><h2>每一处修改，由你确认。</h2><p>核对修复依据与验收结果，再决定是否接受补丁。</p></div>
       <span class="badge" :class="verified ? 'neutral' : 'amber'">{{ verified ? '验证已通过' : '尚未通过验证' }}</span>
     </div>
+    <section v-if="accounting?.receipts?.length" class="meter">
+      <strong>模型用量 · {{ accounting.usage_complete ? '完整' : '待核对' }}</strong>
+      <p>已观测 {{ accounting.tokens_observed }} Token · 另预留 {{ accounting.held_tokens ?? 0 }} Token · {{ accounting.cost_complete ? '可计价' : '费用不完整' }}</p>
+      <details><summary>查看 {{ accounting.receipts.length }} 次请求</summary>
+        <p v-for="r in accounting.receipts" :key="r.request_id">{{ r.role }} {{ r.request_id.slice(0,8) }} · 第 {{ r.attempt + 1 }} 次尝试 · {{ r.status }} · {{ r.tokens }} Token · {{ r.complete ? '已核对' : meterIssues[r.usage_issue ?? ''] ?? '用量未确认' }}</p>
+      </details>
+    </section>
     <section v-if="latest" class="joint">
       <strong>联合验证 · {{ latest.rule }}</strong>
+      <div class="decision-grid">
+        <section><small>最近发现问题的位置</small><b>{{ lastFailure ? (lastFailure.http ? 'HTTP · ' : '模块 · ') + lastFailure.path : '暂无业务反例' }}</b></section>
+        <section><small>决策依据</small><b>{{ lastFailure ? '实际 ' + lastFailure.actual + '，应为 ' + lastFailure.expected : labels[latest.status] }}</b></section>
+        <section><small>下一步</small><b>{{ nextStep }}</b></section>
+      </div>
       <details v-for="(row, index) in task.state.verification_history" :key="index" :open="row === latest">
         <summary>第 {{ index + 1 }} 轮 · {{ row.patch_hash.slice(0, 10) }} · {{ labels[row.status] }}</summary>
         <p v-if="row.design">{{ row.design.rationale }}</p>
+        <p v-if="row.violation">{{ row.violation.source === 'independent' ? '独立抽检' : '已知用例' }} · {{ row.violation.repeated ? '缺陷复发' : '首次发现' }} · 首次候选 {{ row.violation.first_patch.slice(0,10) }} · 基线 {{ labels[row.violation.baseline ?? ''] ?? '未核实' }}</p>
+        <p v-if="row.environment">环境 {{ row.environment.slice(0,12) }}</p>
+        <p v-for="check in row.modules" :key="check.name">{{ check.name }} · {{ check.status === 'failed' ? '失败' : labels[check.status] }} {{ check.exit_code !== undefined ? '· 退出码 ' + check.exit_code : '' }}</p>
         <p v-if="row.size">{{ row.size.files }} 个文件 · +{{ row.size.added }} / −{{ row.size.removed }}</p>
         <p v-for="probe in row.probes" :key="probe.id">历史反例 {{ probe.id.slice(0,8) }} · {{ probe.kind === 'refuted' ? '未再出现' : probe.kind === 'executed' ? '再次出现' : '无法验证' }}</p>
         <template v-for="(batch, i) in [row.regression, row.independent]" :key="i">
@@ -156,6 +182,12 @@ function downloadPatch() {
 </template>
 
 <style scoped>
+.decision-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,155px),1fr)); gap: 12px; }
+.decision-grid small, .decision-grid b { display: block; }
+.decision-grid small { opacity: .74; margin-bottom: 6px; }
+.decision-grid b { font-size: 14px; line-height: 1.55; }
+.meter { margin: 12px 0; font-size: 14px; overflow-wrap: anywhere; }
+.meter summary { cursor: pointer; }
 .joint { border: 1px solid #8798a655; border-radius: 12px; padding: 16px; overflow-wrap: anywhere; }
 .joint details { margin-top: 12px; font-size: 14px; }
 .joint summary { cursor: pointer; font-weight: 600; }

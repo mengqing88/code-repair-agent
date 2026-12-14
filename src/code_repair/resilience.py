@@ -123,6 +123,9 @@ class Execution:
     max_tokens: int | None = None
     max_cost: float | None = None
     prior_accounting: dict = field(default_factory=dict)
+    receipts: list[dict] = field(default_factory=list)
+    request_meta: dict = field(default_factory=dict)
+    on_meter: Callable | None = None
     events: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
     before_node: Callable | None = None
@@ -143,6 +146,79 @@ class Execution:
 
     def remaining(self):
         return max(0.0, self.seconds - (self.clock() - self.started))
+
+    def held(self, key):
+        return self.prior_accounting.get(key, 0) + sum(r.get(key, 0) for r in self.receipts)
+
+    def accounting(self):
+        prior = self.prior_accounting
+        result = {"tokens_observed": self.tokens + prior.get("tokens_observed", 0),
+                  "cost_observed_yuan": self.cost + prior.get("cost_observed_yuan", 0),
+                  "cost_complete": self.cost_known, "usage_complete": self.usage_known}
+        receipts = prior.get("receipts", []) + self.receipts
+        if receipts:
+            result.update(receipts=receipts, held_tokens=self.held("held_tokens"),
+                          held_yuan=self.held("held_yuan"))
+        return result
+
+    def start_wire(self, tokens, cost):
+        meta = self.request_meta
+        meta.update(request_id=uuid4().hex, reserved_tokens=tokens, reserved_yuan=cost,
+                    wire=meta.get("wire", 0) + 1)
+        if self.on_meter:
+            self.on_meter("sending", dict(meta))
+
+    def reconcile(self, request_id, *, input_tokens, output_tokens, cost):
+        """Apply a trusted late receipt once, including after recovery."""
+        if (any(type(n) is not int or n < 0 for n in (input_tokens, output_tokens))
+                or not input_tokens + output_tokens or
+                (cost is not None and (not math.isfinite(cost) or cost < 0))):
+            raise ValueError("invalid settlement")
+        rows = self.prior_accounting.get("receipts", []) + self.receipts
+        found = [r for r in rows if r["request_id"] == request_id]
+        if len(found) != 1 or found[0]["status"] == "rejected":
+            raise ValueError("unknown request")
+        row = found[0]
+        if row["complete"]:
+            if (row["input"], row["output"], row["cost"]) != (input_tokens, output_tokens, cost):
+                raise ValueError("conflicting settlement")
+            return False
+        delta = input_tokens + output_tokens - row["tokens"]
+        if row in self.receipts:
+            self.tokens += delta
+            self.cost += cost or 0
+        else:
+            prior = self.prior_accounting
+            prior["tokens_observed"] += delta
+            prior["cost_observed_yuan"] += cost or 0
+            for key in ("held_tokens", "held_yuan"):
+                prior[key] -= row.get(key, 0)
+            if self.max_tokens is not None:
+                self.max_tokens = max(0, self.max_tokens - delta)
+            if self.max_cost is not None:
+                self.max_cost = max(0, self.max_cost - (cost or 0))
+        row.update(complete=True, input=input_tokens, output=output_tokens, cost=cost,
+                   tokens=input_tokens + output_tokens, held_tokens=0, held_yuan=0,
+                   price_known=cost is not None, reconciled=True)
+        if self.on_account:
+            self.on_account(self)
+        return True
+
+    def finish_wire(self, status, *, tokens=0, cost=None, complete=False, **details):
+        if not self.request_meta.get("request_id"):
+            return
+        row = dict(self.request_meta, status=status, tokens=tokens, cost=cost,
+                   complete=complete, **details)
+        if not complete and status != "rejected":
+            row["held_tokens"] = max(0, row["reserved_tokens"] - tokens)
+            ceiling = row["reserved_yuan"]
+            if ceiling is None and self.max_cost is not None:
+                ceiling = max(0, self.max_cost - self.cost - self.held("held_yuan"))
+            row["held_yuan"] = ceiling or 0
+        self.receipts.append(row)
+        self.request_meta.pop("request_id")
+        if self.on_meter:
+            self.on_meter("received", dict(row))
 
     def check(self):
         if self.remaining() <= 0:
@@ -445,13 +521,15 @@ def trace_workflow_end(state, *, reason=None, path=None, run_id=None):
         ctx.workflow_ended = True
 
 
-def charge_usage(tokens, cost, *, usage_complete=True):
+def charge_usage(tokens, cost, *, usage_complete=True, receipt=None):
     ctx = current()
     if ctx:
         ctx.tokens += tokens
         ctx.cost += cost or 0
         ctx.cost_known = ctx.cost_known and cost is not None and tokens > 0
         ctx.usage_known = ctx.usage_known and usage_complete and tokens > 0
+        if receipt is not None:
+            ctx.finish_wire(tokens=tokens, cost=cost, complete=usage_complete and tokens > 0, **receipt)
         if ctx.on_request and ctx.active_request:
             ctx.on_request("charged", ctx.active_request, None)
             ctx.active_request = None
@@ -555,6 +633,9 @@ def call_with_retry(operation, call, *, classify, replay_safe, parameters=None, 
         trace(operation, "started", parameters=parameters, call_id=call_id, attempt=attempt,
               required=trace_required)
         request_id = uuid4().hex
+        if ctx and operation.startswith("model."):
+            ctx.request_meta = {"call_id": call_id, "attempt": attempt, "operation": operation,
+                                "role": (schema_context() or {}).get("name")}
         if ctx and ctx.on_request:
             ctx.on_request("started", request_id, operation)
             ctx.active_request = request_id
@@ -569,6 +650,9 @@ def call_with_retry(operation, call, *, classify, replay_safe, parameters=None, 
                 # Keep the provider's original code/message, but expose that the bounded retry budget ended.
                 fault.budget_kind = "request_retries"
             fault._repair_diagnostic = record_error(error, fault.as_dict(), operation=operation)
+            if ctx and operation.startswith("model."):
+                ctx.finish_wire("unknown" if fault.outcome_unknown or fault.category == "transient"
+                                else "rejected", error=fault.code)
             if ctx and ctx.on_request:
                 ctx.on_request("unknown" if fault.category == "transient" or fault.outcome_unknown else "rejected", request_id, operation)
                 ctx.active_request = None
@@ -918,10 +1002,7 @@ def _track_node(name, state, function):
     budget["tokens"] = min(budget["tokens"], max(0, state["remaining_budget"]["tokens"] - (ctx.tokens - tokens)))
     budget["cost"] = min(budget["cost"], max(0.0, state["remaining_budget"]["cost"] - (ctx.cost - cost)))
     update["remaining_budget"] = budget
-    prior = ctx.prior_accounting
-    update["accounting"] = {"tokens_observed": ctx.tokens + prior.get("tokens_observed", 0),
-                            "cost_observed_yuan": ctx.cost + prior.get("cost_observed_yuan", 0),
-                            "cost_complete": ctx.cost_known, "usage_complete": ctx.usage_known}
+    update["accounting"] = ctx.accounting()
     update["warnings"] = list(ctx.warnings)
     info = update.get("error_info")
     if info and info["outcome_unknown"]:

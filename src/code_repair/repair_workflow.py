@@ -362,6 +362,7 @@ def llm_propose_patch(
         "previous_validation": state["validation"],
         **({"confirmed_contract": state["verification"], "confirmed_discount": state.get("confirmed_discount"),
             "required_cases": state.get("known_cases", [])} if state.get("verification") else {}),
+        "confirmed_failure": (state.get("verification_history") or [{}])[-1].get("violation"),
         "previous_adversarial_review": {key: value for key, value in state["adversarial_review"].items()
                                         if key != "joint"} if state.get("adversarial_review") else None,
         "previous_application_error": state.get("error_info") if (state.get("error_info") or {}).get("code") == "patch_invalid" else None,
@@ -1174,6 +1175,12 @@ def analyze_and_propose_node(state: RepairState, services: RepairServices) -> di
         update["case_matches"] = result["case_matches"]
     if state.get("confirmed_discount"):
         update["confirmed_discount"] = state["confirmed_discount"]
+    if state.get("verification") and any(
+        r.get("patch_hash") == update["patch_hash"] and r.get("status") == "failed"
+        for r in state.get("verification_history", [])
+    ):
+        update.update(status="failed", last_error="补丁与已经验证失败的候选相同，停止重复修复。",
+                      error_info=error_info(Fault("repeated_candidate", "候选已验证失败", category="business")))
     update = _charge_model_budget(state, result, update)
     if update.get("status") != "budget_exceeded" and update["remaining_budget"]["seconds"] <= 0:  # type: ignore[index]
         update.update(_budget_exceeded(state, "自动运行时间预算已耗尽，模型分析完成后停止流程。"))
@@ -1357,6 +1364,14 @@ def validate_patch_node(state: RepairState, services: RepairServices) -> dict[st
         except Exception as error:  # noqa: BLE001 - 审查服务失败不能当作通过。
             update.update(_record_elapsed(review_input, workflow_clock() - review_started))
             update.update(failure_update(error, operation="agent.reviewer"))
+            if (isinstance(error, Fault) and error.category == "budget"
+                    and error.code in ("token_budget_exceeded", "cost_budget_exceeded")):
+                update.update(status="budget_exceeded", fixed_candidate=state["patch_diff"],
+                              last_error="固定测试通过，独立审查额度不足。已保留候选，追加预算后复验同一补丁。")
+                if state.get("verification"):
+                    partial = {"status": "incomplete", "reason": error.code, "rule": state["verification"]["rule"],
+                               "patch_hash": state["patch_hash"], "known_cases": state.get("known_cases", [])}
+                    update["verification_history"] = [*state.get("verification_history", []), partial]
             trace("model.degradation", "selected", decision=_model_failure_action(update["error_info"]),
                   failure=update["error_info"], details={"stage": "adversarial_review", "status": update["status"]})
             try:
@@ -1377,7 +1392,7 @@ def validate_patch_node(state: RepairState, services: RepairServices) -> dict[st
             update["required_probes"] = adversarial["required_probes"]
         if state.get("verification") and adversarial["approved"]:
             from code_repair.joint_review import matches_candidate
-            if not matches_candidate(state, joint):
+            if not matches_candidate({**state, "adversarial_review": adversarial}, joint):
                 update.update(failure_update(Fault("joint_incomplete", "当前补丁缺少联合验证回执", category="validation")))
                 try:
                     services.restore_checkpoint(state)
@@ -1401,6 +1416,8 @@ def validate_patch_node(state: RepairState, services: RepairServices) -> dict[st
                 update.update(status="needs_input", awaiting_node="propose_patch",
                               fixed_candidate=state["patch_diff"], attempt_count=state["attempt_count"] + 1,
                               question="部分验证完成。请检查缺失模块、运行时或服务。原环境恢复后提交“复验”，将重新验证同一补丁。")
+                if joint.get("reason") == "unconfirmed_review":
+                    update["question"] = "审查发现潜在问题，尚无执行证据。请核对审查意见后提交“复验”。"
                 return update
             if try_reduced:
                 timing["remaining_budget"]["attempts"] -= 1

@@ -13,6 +13,11 @@ const options = [
 const plan = computed(() => draft.value.verification);
 const paths = computed(() => (draft.value.projectFiles || []).map(f => f.path).filter(p => /\.(py|[cm]?[jt]s)$/.test(p)));
 const http = computed(() => plan.value?.targets.some(t => t.via_http));
+const hasTs = computed(() => plan.value?.targets.some(t => t.language === "typescript"));
+const tests = computed(() => paths.value.filter(p => /\.test\.(?:[cm]?js|ts)$/.test(p)));
+function setTests(e: Event) {
+  if (plan.value) plan.value.node_tests = (e.target as HTMLInputElement).value.split(",").map(p => p.trim()).filter(Boolean);
+}
 function target(path = "") {
   return { path, language: language(path), function: "", via_http: false };
 }
@@ -44,6 +49,7 @@ function sync() {
   }
   if (http.value) plan.value.service ??= { language: "python", path: "", function: "" };
   else delete plan.value.service;
+  if (!hasTs.value) delete plan.value.compile_typescript;
 }
 </script>
 
@@ -77,6 +83,11 @@ function sync() {
         <input v-model.trim="plan.service.function" required placeholder="HTTPServer 工厂函数" aria-label="服务工厂函数" />
       </div>
       <button type="button" class="button subtle" :disabled="plan.targets.length >= 8" @click="plan.targets.push(target())">添加验证入口</button>
+      <label v-if="hasTs"><input v-model="plan.compile_typescript" type="checkbox" /> 编译 TypeScript 入口（需 tsc）</label>
+      <label v-if="plan.targets.some(t => t.language !== 'python')">Node 测试（可选，最多 8 个，英文逗号分隔）
+        <input :value="plan.node_tests?.join(', ')" list="joint-tests" placeholder="tests/cart.test.mjs" @change="setTests" />
+      </label>
+      <datalist id="joint-tests"><option v-for="p in tests" :key="p" :value="p" /></datalist>
       <label><input v-model="plan.simplify" type="checkbox" /> 尝试精简补丁并完整复验</label>
     </template>
   </div>

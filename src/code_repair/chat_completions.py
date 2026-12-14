@@ -121,6 +121,7 @@ def responses_view(reply):
         return result
     choice = choices[0]
     reason = _field(choice, "finish_reason")
+    result.finish_reason = reason if reason in ("stop", "tool_calls", "length", "content_filter") else "other"
     if not isinstance(reason, str) or reason not in {"stop", "tool_calls"}:
         result.status = "incomplete"
     message = _field(choice, "message")

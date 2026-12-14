@@ -253,10 +253,7 @@ class ProgressStore:
         budget["seconds"] = min(budget["seconds"], context.remaining())
         budget["tokens"] = min(budget["tokens"], max(0, context.max_tokens - context.tokens))
         budget["cost"] = min(budget["cost"], max(0, context.max_cost - context.cost))
-        prior = context.prior_accounting
-        task["state"]["accounting"] = {"tokens_observed": prior.get("tokens_observed", 0) + context.tokens,
-            "cost_observed_yuan": prior.get("cost_observed_yuan", 0) + context.cost,
-            "cost_complete": context.cost_known, "usage_complete": context.usage_known}
+        task["state"]["accounting"] = context.accounting()
         task["progress"]["clock"] = {"boot": boot_identity(), "tick": time.monotonic(),
                                       "remaining": budget["seconds"]}
         self.put(task)

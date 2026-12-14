@@ -51,6 +51,64 @@ console.log("JOINT_RESULT=" + JSON.stringify(results));
 """
 
 
+def _copy(directory, names):
+    excluded = shutil.ignore_patterns(".git", ".env*", ".mcp.json", "__pycache__", "node_modules")(directory, names)
+    for name in names:
+        item = Path(directory) / name
+        if item.is_symlink() or (hasattr(item, "is_junction") and item.is_junction()):
+            excluded.add(name)
+    return excluded
+
+
+def module_checks(toolbox, root, plan, deadline):
+    commands = []
+    if plan.compile_typescript:
+        files = sorted({t.path for t in plan.targets if t.language == "typescript"})
+        commands.append(("tsc", ["tsc", "--target", "es2022", "--module", "nodenext", "--skipLibCheck",
+                                  "--noEmitOnError", "--outDir", ".joint-build", *["./" + f for f in files]]))
+    if plan.node_tests:
+        commands.append(("node --test", ["node", "--test", *["./" + f for f in plan.node_tests]]))
+    results = []
+    for label, argv in commands:
+        row = {"name": label, "argv": argv, "status": "unavailable"}
+        results.append(row)
+        if monotonic() >= deadline:
+            row["status"] = "timeout"
+            continue
+        try:
+            with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
+                copy = Path(tmp) / "source"
+                shutil.copytree(root, copy, ignore=_copy)
+                if label == "node --test" and not all((copy / p).is_file() for p in plan.node_tests):
+                    row["reason"] = "缺少已确认的 Node 测试文件"
+                    continue
+                env = {k: v for k, v in os.environ.items() if k.upper() in {"PATH", "SYSTEMROOT", "TEMP", "TMP"}}
+                command = argv
+                if label == "tsc" and toolbox.execution_backend == "host":
+                    compiler = Path(__file__).resolve().parents[2] / "frontend/node_modules/typescript/bin/tsc"
+                    if compiler.is_file():
+                        command = ["node", str(compiler), *argv[1:]]
+                result = run_execution(command, workspace=copy, timeout=max(.01, min(25, deadline - monotonic())),
+                                       backend=toolbox.execution_backend, host_env=env, task_id=toolbox.task_id)
+                output = (result.stdout or "") + (result.stderr or "")
+                row.update(exit_code=result.returncode, output_hash=digest(output))
+                if result.returncode == 0:
+                    row["status"] = "passed"
+                elif result.returncode not in (125, 126, 127) and not any(
+                    msg in output for msg in ("not found", "ERR_MODULE_NOT_FOUND", "Cannot find module",
+                                              "Cannot find package", "TS2307", "TS2688")
+                ):
+                    row["status"] = "failed"
+        except subprocess.TimeoutExpired:
+            row["status"] = "timeout"
+        except OSError:
+            pass
+        except Fault as exc:
+            if exc.outcome_unknown or exc.category not in {"transient", "environment"}:
+                raise
+    return results
+
+
 def run_target(toolbox, root, plan, target, inputs, timeout):
     data = {"target": target.model_dump(), "inputs": inputs}
     if target.via_http:
@@ -64,14 +122,7 @@ def run_target(toolbox, root, plan, target, inputs, timeout):
     env = {k: v for k, v in os.environ.items() if k.upper() in {"PATH", "SYSTEMROOT", "TEMP", "TMP"}}
     with tempfile.TemporaryDirectory(dir=root.parent, prefix="verify-") as temp:
         workspace = Path(temp) / "source"
-        def ignore(directory, names):
-            excluded = shutil.ignore_patterns(".git", ".env*", ".mcp.json", "__pycache__")(directory, names)
-            for name in names:
-                item = Path(directory) / name
-                if item.is_symlink() or (hasattr(item, "is_junction") and item.is_junction()):
-                    excluded.add(name)
-            return excluded
-        shutil.copytree(root, workspace, ignore=ignore)
+        shutil.copytree(root, workspace, ignore=_copy)
         for entry in [target, plan.service] if target.via_http else [target]:
             path = (workspace / entry.path).resolve()
             if not path.is_relative_to(workspace.resolve()) or not path.is_file():

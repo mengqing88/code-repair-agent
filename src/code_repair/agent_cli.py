@@ -518,6 +518,7 @@ def _update_workflow_result(result: dict[str, object], state: RepairState) -> No
         "remaining_budget": state["remaining_budget"],
         "diagnosis": state["diagnosis"],
         "verification_history": state.get("verification_history", []),
+        "accounting": state.get("accounting", {}),
         "patch_hash": state["patch_hash"],
         "validation": validation,
         "question": state["question"],

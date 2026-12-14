@@ -2372,7 +2372,9 @@ class RepairRunner:
             actual_hash = hashlib.sha256((state.get("patch_diff") or "").encode("utf-8")).hexdigest()
             if state.get("verification"):
                 from code_repair.joint_review import matches_candidate
-                if not matches_candidate(state, (state.get("adversarial_review") or {}).get("joint")):
+                if not matches_candidate(state, (state.get("adversarial_review") or {}).get("joint"),
+                                         environment=task["config"].get("execution_manifest_hash"),
+                                         baseline=task["config"].get("checkpoint")):
                     raise HTTPException(409, "联合验证结果与当前补丁不一致")
             if (task["execution"] != "idle" or state["status"] != "reviewable"
                     or validation.get("passed") is not True or state.get("patch_hash") != request.patch_hash

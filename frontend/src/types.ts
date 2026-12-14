@@ -10,6 +10,12 @@ interface VerificationBatch {
   failure?: { path: string; args: unknown[]; expected: unknown; actual: unknown } | null;
 }
 interface JointReport {
+  version?: number;
+  reason?: string;
+  environment?: string;
+  modules?: {name: string; status: string; exit_code?: number}[];
+  violation?: {path: string; function: string; http: boolean; first_patch: string; repeated: boolean;
+    source: string; baseline?: string; baseline_actual?: unknown; actual: unknown; expected: unknown};
   status: string;
   rule: string;
   patch_hash: string;
@@ -37,7 +43,7 @@ export interface TaskDraft {
   testCommand: string;
   reproduceCommand: string;
   regressionCommand?: string;
-  verification?: {rule: string; targets: JointTarget[]; service?: JointTarget; lower?: number; upper?: number; simplify: boolean};
+    verification?: {rule: string; targets: JointTarget[]; service?: JointTarget; lower?: number; upper?: number; simplify: boolean; compile_typescript?: boolean; node_tests?: string[]};
   /** 用户在提交前明确确认的只读计划版本；未预览时不发送。 */
   confirmedPlan?: RepairPlan | null;
 }
@@ -182,7 +188,8 @@ export interface RepairTask {
     budget_exhausted?: BudgetKind | null;
     error_info?: StructuredError | null;
     warnings?: string[];
-    accounting?: { tokens_observed: number; cost_observed_yuan: number; cost_complete: boolean; usage_complete: boolean };
+    accounting?: { tokens_observed: number; cost_observed_yuan: number; cost_complete: boolean; usage_complete: boolean;
+      held_tokens?: number; held_yuan?: number; receipts?: {request_id: string; complete: boolean; tokens: number; status: string; attempt: number; usage_issue?: string; role?: string}[] };
     memory_saved: boolean;
     code_evidence: { path: string; start_line: number; end_line: number; quote: string; reason: string }[];
     case_matches: CaseMatch[];
