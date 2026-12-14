@@ -54,7 +54,7 @@ function downloadPatch() {
       <strong>模型用量 · {{ accounting.usage_complete ? '完整' : '待核对' }}</strong>
       <p>已观测 {{ accounting.tokens_observed }} Token · 另预留 {{ accounting.held_tokens ?? 0 }} Token · {{ accounting.cost_complete ? '可计价' : '费用不完整' }}</p>
       <details><summary>查看 {{ accounting.receipts.length }} 次请求</summary>
-        <p v-for="r in accounting.receipts" :key="r.request_id">{{ r.role }} {{ r.request_id.slice(0,8) }} · 第 {{ r.attempt + 1 }} 次尝试 · {{ r.status }} · {{ r.tokens }} Token · {{ r.complete ? '已核对' : meterIssues[r.usage_issue ?? ''] ?? '用量未确认' }}</p>
+        <p v-for="r in accounting.receipts" :key="r.request_id">{{ r.role }} {{ r.request_id.slice(0,8) }} · 第 {{ r.attempt + 1 }} 次尝试 · {{ r.status }} · {{ r.tokens }} Token · {{ r.status === 'rejected' ? '请求被拒绝，未占用预留' : r.complete ? '已核对' : meterIssues[r.usage_issue ?? ''] ?? '用量未确认' }}</p>
       </details>
     </section>
     <section v-if="latest" class="joint">

@@ -25,7 +25,7 @@ from code_repair.chat_completions import api_style, schema_mode, chat_request, r
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 from code_repair.resilience import (Fault, bounded_timeout, call_with_retry, charge_usage, current,
                         retry_after_seconds, schema_context, output_token_limit, error_info, traced_call, trace,
-                        current_stage, stage_before_request, stage_output_token_limit)
+                        current_stage, stage_before_request, stage_output_token_limit, wait_for_compaction_slot)
 
 
 DEFAULT_MAX_OUTPUT_TOKENS = 40_960
@@ -197,6 +197,7 @@ def _send_context_request(client, request, settings, recovery, *, timeout=60.0, 
                 raise Fault("context_window_exceeded", "压缩后模型仍拒绝上下文，已停止；没有重新执行工具",
                             category="validation", next_action="核对实际模型窗口或缩小任务输入") from error
             recovery.update(forced=True, rejected=prepared)
+            wait_for_compaction_slot(deadline)
 
 
 def check_embedding_budget(request, rate):
@@ -493,6 +494,28 @@ def _ask_model_with_tools(model_input, tools, env_path=None, *, optional_tools=f
     )
 
 
+def _rate_limit_response(error):
+    """Inspect the original envelope. The SDK may expose only the inner error."""
+    try:
+        body = error.response.json()
+    except ValueError:
+        return False, False
+    if not isinstance(body, dict):
+        return False, False
+    detail = body.get("error", body)
+    if not isinstance(detail, dict):
+        return False, False
+    quota = any(detail.get(k) in ("insufficient_quota", "billing_hard_limit_reached")
+                for k in ("code", "type"))
+    # Only an error-only response releases the estimate. Unrecognized fields
+    # may contain partial output, usage or a charge from a gateway.
+    keys = {"message", "code", "type", "param", "status", "request_id", "requestId"}
+    rejected = (any(isinstance(detail.get(k), str) and detail[k].strip()
+                    for k in ("message", "code", "type"))
+                and body.keys() <= keys | {"error"} and detail.keys() <= keys)
+    return rejected, quota
+
+
 def _service_fault(error, label):
     if isinstance(error, APITimeoutError):
         return Fault("upstream_timeout", f"{label}请求超时", category="transient", retryable=True,
@@ -501,13 +524,20 @@ def _service_fault(error, label):
         return Fault("connection_failed", f"无法连接{label}服务", category="transient", retryable=True)
     if isinstance(error, APIStatusError):
         status = error.status_code
-        retryable = status in (429, 500, 502, 503, 504)
-        category = "transient" if retryable else "permission" if status in (401, 403) else "validation" if status in (400, 422) else "business"
+        if status == 429:
+            rejected, quota = _rate_limit_response(error)
+            return Fault("upstream_http_429", f"{label}服务返回 HTTP 429",
+                         category="business" if quota else "transient", retryable=not quota,
+                         retry_after=retry_after_seconds(error.response.headers),
+                         details={"request_rejected": rejected, "quota_exhausted": quota},
+                         next_action="检查服务账号额度和计费上限" if quota else "等待限流窗口结束后重试")
+        retryable = status in (500, 502, 503, 504)
+        uncertain = status == 408 or 500 <= status < 600
+        category = "transient" if uncertain else "permission" if status in (401, 403) else "validation" if status in (400, 422) else "business"
         action = {
             401: "检查服务凭据是否有效",
             402: "检查服务账号余额和模型计费权限",
             403: "检查服务账号对该模型的权限",
-            429: "等待限流窗口结束后重试",
         }.get(status, "等待服务恢复后重试" if retryable else "检查配置、权限或请求参数")
         return Fault(f"upstream_http_{status}", f"{label}服务返回 HTTP {status}", category=category,
                      retryable=retryable, retry_after=retry_after_seconds(error.response.headers),

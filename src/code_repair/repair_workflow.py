@@ -88,6 +88,8 @@ def _model_failure_action(info):
     if info.get("category") == "budget":
         return "stop_for_budget"
     if info.get("code") == "upstream_http_429":
+        if (info.get("details") or {}).get("quota_exhausted"):
+            return "check_model_account_credit"
         return "wait_for_rate_limit"
     if info.get("category") == "transient":
         return "retry_after_service_recovery"

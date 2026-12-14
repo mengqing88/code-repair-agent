@@ -15,6 +15,7 @@ import random
 import signal
 import sqlite3
 import subprocess
+import threading
 import time
 from typing import Callable
 from uuid import uuid4
@@ -539,6 +540,12 @@ def charge_usage(tokens, cost, *, usage_complete=True, receipt=None):
 
 def retry_after_seconds(headers, now=None):
     value = headers.get("retry-after") if headers else None
+    if value is None and headers and "retry-after-ms" in headers:
+        try:
+            millis = float(headers["retry-after-ms"])
+            return max(0.0, millis / 1000) if math.isfinite(millis) else None
+        except (ValueError, TypeError):
+            return None
     if value is None:
         return None
     try:
@@ -557,13 +564,14 @@ class Circuit:
     def __init__(self, path: Path | None = None, threshold=3, cooldown=30):
         self.path, self.threshold, self.cooldown = path, threshold, cooldown
         self.memory = {}
+        self.lock = threading.Lock()
 
     def _update(self, key, action):
         if self.path is None:
-            state = self.memory.get(key, [0, 0.0])
-            value, state = action(state)
-            self.memory[key] = state
-            return value
+            with self.lock:
+                value, state = action(self.memory.get(key, [0, 0.0]))
+                self.memory[key] = state
+                return value
         self.path.parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(self.path, timeout=5)
         try:
@@ -603,6 +611,67 @@ class Circuit:
 _DEFAULT_CIRCUIT = Circuit()
 
 
+class ModelPacer:
+    """A separate (interval, next slot) row shared by roles and workers."""
+    def __init__(self, circuit, endpoint, model):
+        self.circuit = circuit
+        self.key = digest(["model.pacing.v1", str(endpoint).rstrip("/"), model])
+        self.slot = None
+
+    def throttle(self, retry_after, jitter):
+        def update(state):
+            interval, until = state
+            now = time.time()
+            interval = min(32, max(2, interval * 2))
+            until = max(until, now + max(interval, retry_after or 0) + jitter(0, interval / 4))
+            return until - now, [interval, until]
+        return self.circuit._update(self.key, update)
+
+    def acquire(self):
+        def claim(state):
+            interval, until = state
+            now = time.time()
+            if now < until:
+                return until - now, state
+            if not interval or now - until >= 60:
+                self.slot = None
+                return 0, [0, 0.0]
+            self.slot = [interval, now + interval]
+            return 0, self.slot
+        return self.circuit._update(self.key, claim)
+
+    def success(self):
+        if self.slot is None:
+            return
+
+        def relax(state):
+            # A late success must not undo a newer 429 or another worker's slot.
+            if state != self.slot:
+                return None, state
+            interval, until = state
+            reduced = interval // 2
+            return None, [reduced, until - interval + reduced]
+        self.circuit._update(self.key, relax)
+
+
+def _wait_budget(deadline):
+    left = deadline - time.monotonic()
+    ctx = current()
+    if ctx:
+        left = min(left, ctx.remaining() - ctx.reserved_seconds)
+    stage = stage_remaining_seconds()
+    return min(left, stage) if stage is not None else left
+
+
+_compaction_gate = ContextVar("model_compaction_gate", default=None)
+
+
+def wait_for_compaction_slot(deadline):
+    gate = _compaction_gate.get()
+    if gate:
+        gate(deadline)
+
+
 def call_with_retry(operation, call, *, classify, replay_safe, parameters=None, endpoint="local",
                     max_retries=2, sleep=time.sleep, jitter=random.uniform, circuit=None,
                     attempt_timeout=60.0, total_timeout=120.0):
@@ -613,8 +682,26 @@ def call_with_retry(operation, call, *, classify, replay_safe, parameters=None, 
     trace_required = bool(ctx and ctx.trace_path)
     breaker = circuit or (Circuit(ctx.circuit_path) if ctx and ctx.circuit_path else _DEFAULT_CIRCUIT)
     key = digest([operation, endpoint])
+    pacer = (ModelPacer(breaker, endpoint, (parameters or {}).get("model"))
+             if operation.startswith("model.") else None)
     call_id = uuid4().hex
     local_deadline = time.monotonic() + total_timeout
+
+    def wait_for_slot(deadline):
+        while True:
+            if _wait_budget(deadline) <= 0:
+                raise budget_fault("当前调用时间已耗尽，未发送请求", code="deadline_exceeded")
+            delay = pacer.acquire()
+            if delay <= 0:
+                return
+            if _wait_budget(deadline) <= delay + 0.05:
+                raise Fault("upstream_http_429", "剩余时间不足以等待限流解除，未发送请求",
+                            category="transient", retryable=True, retry_after=delay,
+                            details={"not_sent": True}, next_action="等待限流窗口结束后重试")
+            trace(operation, "waiting", call_id=call_id, attempt=attempt,
+                  decision=f"rate_limit:{delay:.3f}s", required=trace_required)
+            sleep(delay)
+
     for attempt in range(max_retries + 1):
         attempt_left = stage_remaining_seconds()
         if ctx:
@@ -624,10 +711,13 @@ def call_with_retry(operation, call, *, classify, replay_safe, parameters=None, 
         if attempt_left is not None and attempt_left <= 0:
             raise budget_fault("当前阶段时间预算已耗尽，未发送请求", code="deadline_exceeded")
         try:
+            if pacer:
+                wait_for_slot(local_deadline)
             breaker.permit(key)
         except Exception as fault:
             trace(operation, "failed", call_id=call_id, attempt=attempt, fault=fault,
-                  decision="circuit_check_failed", required=trace_required)
+                  decision="rate_limit_wait_failed" if getattr(fault, "code", "") == "upstream_http_429"
+                  else "circuit_check_failed", required=trace_required)
             raise
         started = time.monotonic()
         trace(operation, "started", parameters=parameters, call_id=call_id, attempt=attempt,
@@ -640,7 +730,14 @@ def call_with_retry(operation, call, *, classify, replay_safe, parameters=None, 
             ctx.on_request("started", request_id, operation)
             ctx.active_request = request_id
         try:
-            result = call(bounded_timeout(min(attempt_timeout, max(0.001, local_deadline - time.monotonic()))))
+            remaining = _wait_budget(local_deadline) if pacer else local_deadline - time.monotonic()
+            if remaining <= 0:
+                raise budget_fault("外部调用时间预算已耗尽", code="deadline_exceeded")
+            gate_token = _compaction_gate.set(wait_for_slot if pacer else None)
+            try:
+                result = call(bounded_timeout(min(attempt_timeout, remaining)))
+            finally:
+                _compaction_gate.reset(gate_token)
         except Exception as error:
             fault = error if isinstance(error, Fault) else classify(error)
             exhausted_retries = (
@@ -650,28 +747,38 @@ def call_with_retry(operation, call, *, classify, replay_safe, parameters=None, 
                 # Keep the provider's original code/message, but expose that the bounded retry budget ended.
                 fault.budget_kind = "request_retries"
             fault._repair_diagnostic = record_error(error, fault.as_dict(), operation=operation)
-            if ctx and operation.startswith("model."):
-                ctx.finish_wire("unknown" if fault.outcome_unknown or fault.category == "transient"
-                                else "rejected", error=fault.code)
-            if ctx and ctx.on_request:
-                ctx.on_request("unknown" if fault.category == "transient" or fault.outcome_unknown else "rejected", request_id, operation)
-                ctx.active_request = None
-            if ctx and (fault.outcome_unknown or fault.category == "transient"):
+            limited = pacer is not None and fault.code == "upstream_http_429"
+            unknown = fault.outcome_unknown or fault.category == "transient"
+            if limited:
+                unknown = fault.outcome_unknown or not (fault.details.get("request_rejected")
+                                                       or fault.details.get("not_sent"))
+            elif ctx and pacer and ctx.request_meta.get("request_id") and fault.code == "upstream_protocol":
+                # A failure decoding a response after sending is not a provider rejection.
+                unknown = True
+            status = "unknown" if unknown else "rejected"
+            if ctx and pacer:
+                ctx.finish_wire(status, error=fault.code)
+            if ctx and unknown:
                 ctx.cost_known = ctx.usage_known = False
+            if ctx and ctx.on_request:
+                ctx.on_request(status, request_id, operation)
+                ctx.active_request = None
             try:
-                if fault.retryable and fault.category == "transient":
+                if limited and fault.retryable and not fault.details.get("not_sent"):
+                    fault.retry_after = pacer.throttle(fault.retry_after, jitter)
+                if not limited and fault.retryable and fault.category == "transient":
                     breaker.failure(key)
                 else:
                     breaker.success(key)
             except Exception as bookkeeping_error:
                 raise Fault("retry_state_failed", "请求失败且重试状态记录失败，已停止重试", category="storage",
                             causes=[error_info(fault), error_info(bookkeeping_error, operation="circuit.write")]) from bookkeeping_error
-            left = min(ctx.remaining() if ctx else float("inf"), local_deadline - time.monotonic())
-            stage_left = stage_remaining_seconds()
-            if stage_left is not None:
-                left = min(left, stage_left)
-            delay = max(jitter(0, min(8.0, 0.5 * 2**attempt)), fault.retry_after or 0.0)
-            retry = fault.category == "transient" and fault.retryable and replay_safe and attempt < max_retries and left > delay + 0.05
+            delay = fault.retry_after or 0.0
+            if not limited:
+                delay = max(jitter(0, min(8.0, 0.5 * 2**attempt)), delay)
+            retry = (fault.category == "transient" and fault.retryable and replay_safe
+                     and attempt < max_retries and _wait_budget(local_deadline) > delay + 0.05
+                     and not fault.details.get("not_sent"))
             trace(operation, "retry" if retry else "failed", call_id=call_id, attempt=attempt,
                   elapsed=time.monotonic() - started, fault=fault,
                   decision=f"backoff:{delay:.3f}s" if retry else "stop", required=trace_required)
@@ -680,6 +787,8 @@ def call_with_retry(operation, call, *, classify, replay_safe, parameters=None, 
             sleep(delay)
         else:
             try:
+                if pacer:
+                    pacer.success()
                 breaker.success(key)
             except Exception as error:
                 error_info(error, operation="circuit.success")
