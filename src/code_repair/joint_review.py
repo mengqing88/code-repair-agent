@@ -7,7 +7,7 @@ from pathlib import Path
 from time import monotonic
 
 from code_repair.patch_correction import split_patch, CorrectionRejected
-from code_repair.resilience import digest
+from code_repair.resilience import Fault, digest
 from code_repair.verification import VerificationPlan, public_cases, design_cases, fresh_cases, smaller_order
 from code_repair.verification_runner import check_batch, module_checks
 
@@ -193,6 +193,8 @@ def joint_review(state, toolbox, call=None, *, independent=True, seed_key=None):
     from code_repair.adversarial_review import review_patch, _probe_runner
     from code_repair.llm_client import ask_model_with_usage
     from code_repair.resilience import trace
+    progress = {}
+    state = {**state, "_review_progress": progress}
     result = review_patch(state, toolbox, call) if call else review_patch(state, toolbox)
     if not state.get("verification"):
         return result
@@ -221,8 +223,12 @@ def joint_review(state, toolbox, call=None, *, independent=True, seed_key=None):
                                  "patch_hash": state["patch_hash"], "known_cases": state.get("known_cases", []),
                                  "probes": receipts})
             return result
-    report, usage = verify_candidate(state, toolbox, call or ask_model_with_usage,
-                                     independent=independent, seed_key=seed_key)
+    try:
+        report, usage = verify_candidate(state, toolbox, call or ask_model_with_usage,
+                                         independent=independent, seed_key=seed_key)
+    except Fault as error:
+        error.review_checkpoint = progress
+        raise
     report["review_digest"] = digest(result.get("checks", []))
     report["probes"] = receipts
     trace("validation.check", "recorded", details={"stage": "joint", "patch_hash": state["patch_hash"],

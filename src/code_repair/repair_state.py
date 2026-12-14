@@ -198,6 +198,7 @@ class RepairState(TypedDict):
     required_probes: NotRequired[list[dict]]
     original_candidate: NotRequired[dict]
     fixed_candidate: NotRequired[str | None]
+    review_checkpoint: NotRequired[dict | None]
 
 
 def create_initial_state(

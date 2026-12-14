@@ -42,6 +42,29 @@ def only_identical_hunks(patch: str) -> bool:
     return bool(hunks) and all(removed == added for removed, added in hunks)
 
 
+def terminate_diff(patch: str) -> str:
+    """Terminate only a complete final unified hunk. Never infer a missing source line."""
+    if not patch or patch.endswith(("\n", "\r")) or "\0" in patch:
+        return patch
+    lines = patch.split("\n")
+    if not any(line.startswith("--- ") and lines[i + 1].startswith("+++ ")
+               for i, line in enumerate(lines[:-1])):
+        return patch
+    for i in range(len(lines) - 1, -1, -1):
+        header = _HUNK.fullmatch(lines[i])
+        if header is None:
+            continue
+        body = lines[i + 1:]
+        if not body or not all(s.startswith((" ", "+", "-")) or
+                               s == "\\ No newline at end of file" for s in body):
+            return patch
+        counts = tuple(sum(s[0] in chars for s in body) for chars in (" -", " +"))
+        if counts == (int(header[2] or 1), int(header[4] or 1)):
+            return patch + "\n"
+        break
+    return patch
+
+
 def recount_hunks(patch):
     """Return the original on ambiguous body syntax; Git still validates the candidate."""
     lines = patch.splitlines(keepends=True)

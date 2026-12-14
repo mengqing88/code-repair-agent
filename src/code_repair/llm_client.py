@@ -128,6 +128,11 @@ def limit_request_budget(request, settings, *, force_compaction=False, optional_
     if output_limit < 16:
         raise Fault("cost_budget_exceeded" if limiting_kind == "cost" else "token_budget_exceeded",
                     "剩余预算不足以覆盖输入和最小回复，未发送模型请求", category="budget")
+    if context.expand_from and output_limit <= context.expand_from:
+        if window_output_limit <= context.expand_from:
+            raise Fault("model_incomplete", "窗口或阶段限制无法扩大回复，未重发", category="protocol")
+        raise Fault("cost_budget_exceeded" if limiting_kind == "cost" else "token_budget_exceeded",
+                    "剩余额度无法扩大被截断的回复，未重发", category="budget")
     request["max_output_tokens"] = output_limit
     trace("model.budget", "limited", details={"estimation_method": estimation_method,
         "input_token_estimate": input_ceiling, "reserved_output_tokens": output_limit,
@@ -181,6 +186,7 @@ def _send_context_request(client, request, settings, recovery, *, timeout=60.0, 
         if context:
             ceiling, _ = _estimate_input_tokens(wire, framing_tokens=512)
             limit = prepared["max_output_tokens"]
+            context.request_meta["output_limit"] = limit
             context.start_wire(ceiling + limit, _estimate_cost_yuan(settings, ceiling, limit))
         try:
             options = {"timeout": remaining} if recovery["forced"] or current_stage() else {}
@@ -334,7 +340,9 @@ def _response_usage(response, settings):
     issue = ("missing_split" if reported_input is None or reported_output is None else
              "total_mismatch" if not usage_complete else "empty_usage" if not total_tokens else None)
     charge_usage(total_tokens, cost, usage_complete=usage_complete, receipt={
-        "finish_reason": getattr(response, "finish_reason", None), "usage_issue": issue,
+        "finish_reason": (getattr(response, "finish_reason", None) or
+                          getattr(getattr(response, "incomplete_details", None), "reason", None)),
+        "usage_issue": issue,
         "adapter_error": response.adapter_error[0] if getattr(response, "adapter_error", None) else None,
         "status": getattr(response, "status", None), "input": reported_input,
         "output": reported_output, "reported_total": reported_total,

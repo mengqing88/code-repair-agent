@@ -95,7 +95,7 @@ def design_cases(state, plan, call):
         + plan.model_dump_json(exclude={"targets", "service"})
     )
     with agent_turn(AgentRole.TEST_DESIGNER, state, node="test_design"):
-        return generate_object(prompt, call, Design, validate=validate, max_corrections=1)
+        return generate_object(prompt, call, Design, validate=validate, max_corrections=1, max_output_tokens=4096)
 
 
 def expected(plan, args):

@@ -10,6 +10,7 @@ interface VerificationBatch {
   failure?: { path: string; args: unknown[]; expected: unknown; actual: unknown } | null;
 }
 interface JointReport {
+  completed_aspects?: string[];
   version?: number;
   reason?: string;
   environment?: string;

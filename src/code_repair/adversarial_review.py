@@ -10,7 +10,8 @@ from pydantic import Field
 from code_repair.input_protection import protect_input
 from code_repair.llm_client import ask_model_with_usage
 from code_repair.model_contracts import Contract, generate_object
-from code_repair.resilience import Fault, run_process, stage_window, trace
+from code_repair.resilience import Fault, current, digest, run_process, stage_window, trace
+from code_repair.runtime_config import active_manifest
 from code_repair.stage_budget import STAGE_REVIEW
 from code_repair.review_evidence import (EVIDENCE_LABELS, blocking_findings, classify_checks,
                                          evidence_report, prepare_probe_sources, run_probe)
@@ -92,6 +93,72 @@ def static_findings(before, after, path):
     return findings
 
 
+def _review_checks(state, sources, prompt, call, validate, identity):
+    """Keep only validated model answers. Probes and local checks always run again."""
+    previous = state.get("review_checkpoint") or {}
+    saved = previous.get("checks", []) if previous.get("identity") == identity else []
+    progress = state.get("_review_progress", {})
+    progress.update(identity=identity, checks=[])
+    usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    costs = []
+
+    def add(meter):
+        for key in usage:
+            usage[key] += meter["token_usage"][key]
+        costs.append(meter.get("estimated_cost"))
+
+    checks = progress["checks"]
+    summary = "已汇总边界、兼容性和补丁风险三项审查"
+    split = bool(saved) or len(sources) >= 3 or len(prompt) > 24000 or (
+        previous.get("identity") == identity and previous.get("split"))
+    try:
+        if not split:
+            ctx = current()
+            offset = len(ctx.receipts) if ctx else 0
+            try:
+                parsed, meter = generate_object(prompt, call, PatchReview, validate=validate,
+                                                max_output_tokens=16384 if len(sources) > 1 else 12288)
+                checks.extend(parsed["checks"])
+                summary = parsed["summary"]
+                add(meter)
+            except Fault as error:
+                row = ctx.receipts[-1] if ctx and len(ctx.receipts) > offset else {}
+                if error.code != "model_incomplete" or row.get("finish_reason") not in ("length", "max_output_tokens"):
+                    raise
+                split = True
+                trace("review.split", "started", decision="length")
+        if split:
+            progress["split"] = True
+            parts = {item["aspect"]: item for item in saved}
+            for aspect in ("boundary_inputs", "behavior_compatibility", "patch_risk"):
+                def validate_part(item):
+                    if item["aspect"] != aspect:
+                        raise ValueError("审查维度与本次分工不符")
+                    validate({"checks": [item]}, partial=True)
+                if aspect in parts:
+                    item = ReviewCheck.model_validate(parts[aspect]).model_dump()
+                    validate_part(item)
+                    trace("review.split", "reused", decision=aspect)
+                else:
+                    instruction = f"本次只审查 {aspect}。仅返回一个 ReviewCheck JSON 对象，包含 aspect、verdict、path、quote、reasoning，依据简洁。"
+                    part_prompt = prompt.replace(_ALL_CHECKS, instruction, 1)
+                    item, meter = generate_object(part_prompt, call, ReviewCheck, validate=validate_part,
+                                                  max_output_tokens=12288, max_corrections=1)
+                    add(meter)
+                checks.append(item)
+        validate({"checks": checks})
+    except Fault as error:
+        error.review_checkpoint = progress
+        raise
+    meter = {"token_usage": usage}
+    if costs and None not in costs:
+        meter["estimated_cost"] = sum(costs)
+    return {"summary": summary, "checks": checks}, meter
+
+
+_ALL_CHECKS = "三个 aspect 各出现一次。只返回 summary、checks；check 包含 aspect、verdict、path、quote、reasoning。"
+
+
 def review_patch(state, toolbox, model_call=None):
     # 审查使用自己的阶段窗口；前序阶段不能通过重试占用这里的预注册时间。
     with stage_window(STAGE_REVIEW):
@@ -151,7 +218,7 @@ def _review_patch(state, toolbox, model_call=None):
         "behavior_compatibility（接口、原有正常路径、异常及副作用）、patch_risk（范围、安全及测试规避）。"
         "每项必须引用 sources 中实际源码 path 和连续 quote，并解释依据。"
         "有反例为 fail，缺少确认依据为 uncertain，仅有充分依据为 pass。"
-        "三个 aspect 各出现一次。只返回 summary、checks；check 包含 aspect、verdict、path、quote、reasoning。"
+        + _ALL_CHECKS +
         "给出 fail 时可以附带可选字段 probe 把该反例变成可执行证据："
         "probe.mode 为 regression 表示候选引入基线不存在的行为回退，为 invariant 表示候选仍未满足该不变量；"
         "probe.code 是只用标准库的 Python 脚本，通过已注入的 SOURCE_ROOT（pathlib.Path）导入被测源码，"
@@ -160,9 +227,9 @@ def _review_patch(state, toolbox, model_call=None):
         "无法写出确定性探针时不要编造 probe，直接给出 fail 并说明依据。\n"
         + json.dumps(data, ensure_ascii=False)
     )
-    def validate(value):
+    def validate(value, partial=False):
         checks = value["checks"]
-        if {check["aspect"] for check in checks} != ASPECTS:
+        if not partial and (len(checks) != 3 or {check["aspect"] for check in checks} != ASPECTS):
             raise ValueError("审查必须覆盖三项且不能重复")
         for check in checks:
             source = sources.get(check["path"])
@@ -171,7 +238,10 @@ def _review_patch(state, toolbox, model_call=None):
                 raise ValueError("审查引用不在实际源码中")
             if check.get("probe") and check["verdict"] != "fail":
                 raise ValueError("只有 fail 结论可以附带可执行探针")
-    parsed, usage = generate_object(prompt, model_call or ask_model_with_usage, PatchReview, validate=validate)
+    identity = digest([state.get("task_id"), state["patch_hash"], toolbox.checkpoint_revision,
+                       sources, state["original_report"], state.get("verification"), state.get("confirmed_discount"),
+                       active_manifest(), getattr(toolbox, "execution_backend", None)])
+    parsed, usage = _review_checks(state, sources, prompt, model_call or ask_model_with_usage, validate, identity)
     checks, probes = classify_checks(parsed["checks"], runner=_probe_runner(state, toolbox))
     blocking = blocking_findings(checks)
     findings = [f"{check['aspect']}: {check['reasoning']}"

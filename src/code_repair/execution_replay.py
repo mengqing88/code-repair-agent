@@ -77,7 +77,7 @@ def replay(task, directory):
     keys = ("status", "patch_hash", "diagnosis", "patch_diff", "validation", "attempt_count", "memory_saved")
     if task["state"].get("verification"):
         keys += ("verification", "verification_history", "known_cases", "required_probes",
-                 "confirmed_discount", "test_design", "original_candidate", "fixed_candidate")
+                 "confirmed_discount", "test_design", "original_candidate", "fixed_candidate", "review_checkpoint")
     if steps:
         trace_state = safe_trace_data({key: task["state"].get(key) for key in keys})
         differences.extend({"field": key, "reason": "final_state_differs"}

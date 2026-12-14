@@ -58,7 +58,7 @@ function downloadPatch() {
       </details>
     </section>
     <section v-if="latest" class="joint">
-      <strong>联合验证 · {{ latest.rule }}</strong>
+      <strong>{{ latest.rule === 'patch_review' ? '补丁审查' : '联合验证 · ' + latest.rule }}</strong>
       <div class="decision-grid">
         <section><small>最近发现问题的位置</small><b>{{ lastFailure ? (lastFailure.http ? 'HTTP · ' : '模块 · ') + lastFailure.path : '暂无业务反例' }}</b></section>
         <section><small>决策依据</small><b>{{ lastFailure ? '实际 ' + lastFailure.actual + '，应为 ' + lastFailure.expected : labels[latest.status] }}</b></section>
@@ -66,6 +66,7 @@ function downloadPatch() {
       </div>
       <details v-for="(row, index) in task.state.verification_history" :key="index" :open="row === latest">
         <summary>第 {{ index + 1 }} 轮 · {{ row.patch_hash.slice(0, 10) }} · {{ labels[row.status] }}</summary>
+        <p v-if="row.completed_aspects">已保存 {{ row.completed_aspects.length }}/3 项审查记录。复验时重新运行固定测试，核对候选与源码后继续。</p>
         <p v-if="row.design">{{ row.design.rationale }}</p>
         <p v-if="row.violation">{{ row.violation.source === 'independent' ? '独立抽检' : '已知用例' }} · {{ row.violation.repeated ? '缺陷复发' : '首次发现' }} · 首次候选 {{ row.violation.first_patch.slice(0,10) }} · 基线 {{ labels[row.violation.baseline ?? ''] ?? '未核实' }}</p>
         <p v-if="row.environment">环境 {{ row.environment.slice(0,12) }}</p>

@@ -42,6 +42,8 @@ def recorded_value(kind, produce, *, input_hash=None, atomic=False):
             if error["type"] == "Fault":
                 fault = Fault(**error["arguments"])
                 fault.error_id = error["error_id"]
+                if "review_checkpoint" in error:
+                    fault.review_checkpoint = deepcopy(error["review_checkpoint"])
                 raise fault
             import builtins
             exception_type = getattr(builtins, error["type"], ValueError)
@@ -64,6 +66,8 @@ def recorded_value(kind, produce, *, input_hash=None, atomic=False):
                 "retry_after", "operation_id", "issues", "details")}
             saved["arguments"]["message"] = str(error)
             saved["error_id"] = error.error_id
+            if hasattr(error, "review_checkpoint"):
+                saved["review_checkpoint"] = deepcopy(error.review_checkpoint)
         tape["events"].append({"kind": kind, "input_hash": input_hash, "error": saved})
         raise
     tape["events"].append({"kind": kind, "input_hash": input_hash, "value": deepcopy(value)})

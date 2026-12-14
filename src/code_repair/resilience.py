@@ -126,6 +126,7 @@ class Execution:
     prior_accounting: dict = field(default_factory=dict)
     receipts: list[dict] = field(default_factory=list)
     request_meta: dict = field(default_factory=dict)
+    expand_from: int = 0
     on_meter: Callable | None = None
     events: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
@@ -622,7 +623,9 @@ class ModelPacer:
         def update(state):
             interval, until = state
             now = time.time()
-            interval = min(32, max(2, interval * 2))
+            # Repeated rejections often span a provider's minute window.
+            interval = (2 if interval < 2 else 12 if interval < 12 else
+                        45 if interval < 45 else min(120, interval * 2))
             until = max(until, now + max(interval, retry_after or 0) + jitter(0, interval / 4))
             return until - now, [interval, until]
         return self.circuit._update(self.key, update)
@@ -633,7 +636,7 @@ class ModelPacer:
             now = time.time()
             if now < until:
                 return until - now, state
-            if not interval or now - until >= 60:
+            if not interval or now - until >= 300:
                 self.slot = None
                 return 0, [0, 0.0]
             self.slot = [interval, now + interval]

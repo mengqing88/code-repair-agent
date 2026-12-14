@@ -340,7 +340,8 @@ def _corrections_exhausted(rejected, *, exhausted_by):
     return fault
 
 
-def generate_object(prompt, call, contract, *, validate=None, max_corrections=10):
+def generate_object(prompt, call, contract, *, validate=None, max_corrections=10,
+                    max_output_tokens=None):
     original = prompt
     tokens = cost = 0
     input_tokens = output_tokens = 0
@@ -348,6 +349,7 @@ def generate_object(prompt, call, contract, *, validate=None, max_corrections=10
     # 阶段策略只能收紧纠错次数；未进入阶段时保持调用方原有默认值。
     max_corrections = stage_correction_limit(max_corrections)
     rejected_records = []
+    expanded = False
     for correction in range(max_corrections + 1):
         if current():
             current().check()
@@ -356,8 +358,36 @@ def generate_object(prompt, call, contract, *, validate=None, max_corrections=10
             remaining = stage_remaining_seconds()
             if remaining is not None and remaining <= 0:
                 raise _corrections_exhausted(rejected_records, exhausted_by="stage_budget")
-        with output_schema({"name": contract.__name__, "schema": contract.model_json_schema()}):
-            response = call(prompt)
+        schema = {"name": contract.__name__, "schema": contract.model_json_schema()}
+        ctx = current()
+        start = len(ctx.receipts) if ctx else 0
+        try:
+            with output_schema(schema, max_output_tokens=max_output_tokens):
+                response = call(prompt)
+        except Fault as exc:
+            # Only repeat a text proposal with a confirmed length stop, never a tool execution.
+            receipt = ctx.receipts[-1] if ctx and len(ctx.receipts) > start else {}
+            if (expanded or contract not in (PatchProposal, RagPatchProposal)
+                    or exc.code != "model_incomplete" or not max_output_tokens
+                    or receipt.get("finish_reason") not in ("length", "max_output_tokens")
+                    or receipt.get("output_limit") != max_output_tokens or not receipt.get("complete")
+                    or max_output_tokens >= 32768):
+                raise
+            expanded = True
+            tokens += receipt["tokens"]
+            input_tokens += receipt["input"]
+            output_tokens += receipt["output"]
+            cost_known = cost_known and receipt["cost"] is not None
+            cost += receipt["cost"] or 0
+            max_output_tokens = min(32768, max_output_tokens * 2)
+            trace("model.output", "length_retry", details={"max_output_tokens": max_output_tokens})
+            previous = ctx.expand_from
+            ctx.expand_from = receipt["output_limit"]
+            try:
+                with output_schema(schema, max_output_tokens=max_output_tokens):
+                    response = call(prompt + "\n上次回复达到长度限制。精简诊断，只返回一份完整、可应用的候选 JSON。")
+            finally:
+                ctx.expand_from = previous
         text = response if isinstance(response, str) else getattr(response, "text", None)
         tokens += getattr(response, "total_tokens", 0)
         input_tokens += getattr(response, "input_tokens", 0)

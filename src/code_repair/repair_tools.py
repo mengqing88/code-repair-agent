@@ -1925,7 +1925,7 @@ class RepairToolbox:
                       self._regression_case, self.execution_backend, self.test_timeout_seconds, self.language,
                       state.get("verification"), state.get("known_cases"), state.get("confirmed_discount")])
         cached = self._last_validation
-        if cached and cached[0] == key:
+        if cached and cached[0] == key and not state.get("review_checkpoint"):
             report = Path(cached[2]["report_path"])
             if report.is_file() and hashlib.sha256(report.read_bytes()).hexdigest() == cached[1]:
                 trace("validation.result", "reused", decision="identical_candidate_and_execution_inputs",

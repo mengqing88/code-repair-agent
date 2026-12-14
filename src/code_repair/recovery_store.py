@@ -236,6 +236,11 @@ class ProgressStore:
                                                    task["state"]["remaining_budget"][key])
         task["state"] = new_state
         progress = task["progress"]
+        if (node == "validate_patch" and update.get("review_checkpoint")
+                and update.get("fixed_candidate") and update.get("status") in {"needs_input", "budget_exceeded"}):
+            # Validation has restored the baseline. A later recheck needs a fresh apply
+            # receipt, while retaining the proposal identity and repair-attempt budget.
+            progress["apply_generation"] = (progress.get("apply_generation") or 0) + 1
         progress.update(in_flight=None, next_node=next_node, last_attempt=attempt["attempt_id"],
                         committed_state=deepcopy(new_state), state_hash=digest(new_state))
         try:
