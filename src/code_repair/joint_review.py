@@ -9,6 +9,8 @@ from time import monotonic
 from code_repair.patch_correction import split_patch, CorrectionRejected
 from code_repair.resilience import Fault, digest
 from code_repair.verification import VerificationPlan, public_cases, design_cases, fresh_cases, smaller_order
+from code_repair.contract_checks import PROPERTIES, mutation_suite
+from code_repair.runtime_config import setting
 from code_repair.verification_runner import check_batch, module_checks
 
 
@@ -99,16 +101,34 @@ def verify_candidate(state, toolbox, call, *, independent=True, seed_key=None):
     if check["status"] == "passed" and independent:
         design = state.get("test_design")
         if not design:
-            design, usage = design_cases(state, plan, call)
+            mode = setting("REPAIR_TEST_DESIGN", default="model")
+            local = plan.rule in PROPERTIES or mode == "local"
+            if mode == "auto" and (state["remaining_budget"]["tokens"] < 8192
+                                   or deadline - monotonic() < 35):
+                local = True
+            if not local:
+                try:
+                    design, usage = design_cases(state, plan, call)
+                except Fault as error:
+                    if (mode != "auto" or error.code != "upstream_http_429" or error.outcome_unknown
+                            or error.details.get("quota_exhausted")):
+                        raise
+                    local = True
+                    report["design_fallback"] = error.code
+            if local:
+                design = {"rule": plan.rule, "boundary": "contract", "focus": "wide",
+                          "rationale": "按已确认契约独立生成，未使用模型设计", "engine": "local"}
         report["design"] = design
         # Only digests and released failures survive.
         excluded = {h for item in history for h in item.get("input_hashes", [])}
         # Derived per task and completed round, so recovery repeats the uncommitted round.
         seed = digest([seed_key or state["task_id"], report["contract"], len(history), report["version"]])
-        batch = fresh_cases(plan, seed, inputs, design["focus"])
-        batch = [args for args in batch if digest(args) not in excluded]
+        excluded.update(h for row in state.get("competition", []) for h in row.get("input_hashes", []))
+        batch = fresh_cases(plan, seed, inputs, design["focus"], excluded_hashes=excluded)
+        batch, report["mutation"] = mutation_suite(plan, inputs, batch, seed, excluded)
         report["input_hashes"] = [digest(args) for args in batch]
-        if not batch:
+        if not batch or report["mutation"]["survivors"]:
+            report["reason"] = "insufficient_coverage"
             report["status"] = "incomplete"
             return report, usage
         check = check_batch(toolbox, root, plan, batch, deadline)
@@ -138,7 +158,7 @@ def verify_candidate(state, toolbox, call, *, independent=True, seed_key=None):
                 report["violation"]["baseline"] = "unavailable"
         if args not in known:
             known.append(args)
-        if isinstance(args[0], list) and len(args[0]) > 2:
+        if plan.rule in ("item_discount", "order_discount") and len(args[0]) > 2:
             def reproduces(trial):
                 probe = check_batch(toolbox, root, plan, [[trial]], deadline)
                 observed = probe.get("failure") or {}

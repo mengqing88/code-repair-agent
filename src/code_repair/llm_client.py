@@ -7,6 +7,8 @@ import sys
 import json
 import time
 from functools import lru_cache
+from contextlib import contextmanager
+from contextvars import ContextVar
 # dataclass：定义不可变的模型调用结果，集中保存回复和用量统计。
 from dataclasses import dataclass
 # Path：表示文件路径；urlsplit：拆分地址，检查 API 地址的协议和主机部分。
@@ -563,6 +565,17 @@ def ask_model_with_usage(prompt: str | Sequence[Mapping[str, object]], env_path:
         return result
 
 
+def select_chat_model(settings, primary, schema):
+    # No inherited price table for a different model.
+    fast = setting("REPAIR_FAST_MODEL", settings)
+    if (fast and (schema or {}).get("name") in {"ReviewCheck", "Design"}
+            and not any(setting(k, settings) for k in ("CHAT_PRICE_PER_1K_TOKENS",
+                "CHAT_INPUT_PRICE_PER_1K_TOKENS", "CHAT_OUTPUT_PRICE_PER_1K_TOKENS",
+                "CHAT_CACHED_INPUT_PRICE_PER_1K_TOKENS"))):
+        return fast
+    return primary
+
+
 def _ask_model_with_usage(prompt, env_path=None):
     """发送文字并返回模型回复及用量；prompt 是发送内容，env_path 可指定配置文件。"""
     if ((isinstance(prompt, str) and not prompt.strip())
@@ -571,6 +584,7 @@ def _ask_model_with_usage(prompt, env_path=None):
 
     settings, api_key, base_url, model = _chat_configuration(env_path)
 
+    model = select_chat_model(settings, model, schema_context())
     _estimate_cost_yuan(settings, 0, 0)  # Reject invalid pricing before sending a billable request.
     request_timeout = _chat_request_timeout(settings)
     request = _response_request(model, prompt, settings)
@@ -604,6 +618,19 @@ def ask_model(prompt: str, env_path: Path | None = None) -> str:
     """发送文字并只返回模型回复，保持旧调用方的字符串接口。"""
     # ask_model_with_usage() 负责请求、错误处理和统计；这里只取兼容旧接口所需的 text 字段。
     return ask_model_with_usage(prompt, env_path).text
+
+
+_embedding_window = ContextVar("retrieval_embedding_window", default=None)
+
+
+@contextmanager
+def embedding_window():
+    """Share successful queries only between the two scope-filtered reads of this retrieval."""
+    token = _embedding_window.set({})
+    try:
+        yield
+    finally:
+        _embedding_window.reset(token)
 
 
 def embed_text(text: str, env_path: Path | None = None) -> list[float]:
@@ -640,6 +667,11 @@ def embed_text(text: str, env_path: Path | None = None) -> list[float]:
     if address.scheme not in ("http", "https") or not address.netloc:
         raise ValueError("EMBEDDING_BASE_URL 必须是包含 http:// 或 https:// 的完整 API 地址")
 
+    window = _embedding_window.get()
+    key = (base_url, model, api_key, text)
+    if window is not None and key in window:
+        trace("embedding.reuse", "completed", details={"model": model})
+        return list(window[key])
     rate = _read_optional_rate(settings, "EMBEDDING_PRICE_PER_1K_TOKENS")
     def send(timeout):
         with OpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0) as client:
@@ -665,6 +697,8 @@ def embed_text(text: str, env_path: Path | None = None) -> list[float]:
         raise Fault("embedding_protocol", "向量服务返回了无效数字", category="protocol")
     trace("embedding.result", "observed", result={"vector": vector, "tokens": tokens, "model": model},
           required=_trace_required())
+    if window is not None:
+        window[key] = tuple(vector)
     return vector
 
 

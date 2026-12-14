@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from code_repair.contract_checks import PROPERTIES, oracle, property_cases, sample
 from code_repair.model_contracts import Contract, generate_object
 from code_repair.multi_agent import AgentRole, agent_turn
 from code_repair.resilience import digest
@@ -43,7 +44,8 @@ class VerificationPlan(BaseModel):
     """The API caller supplies the contract. Repository text cannot enable a runner."""
     model_config = ConfigDict(extra="forbid", strict=True)
     targets: list[Target] = Field(min_length=1, max_length=8)
-    rule: Literal["less_equal", "integer_range", "order_discount", "item_discount", "ask_discount"]
+    rule: Literal["less_equal", "integer_range", "order_discount", "item_discount", "ask_discount",
+                  "sort_ascending", "unique_stable", "json_roundtrip", "idempotent_int", "monotone_int", "reject_negative"]
     lower: int = Field(default=1, ge=-1000000000, le=1000000000)
     upper: int = Field(default=100000000, ge=-1000000000, le=1000000000)
     example: list[int] = Field(default_factory=list, max_length=100)
@@ -99,6 +101,8 @@ def design_cases(state, plan, call):
 
 
 def expected(plan, args):
+    if plan.rule in PROPERTIES:
+        return oracle(plan.rule, args)
     if plan.rule == "less_equal":
         return args[0] <= args[1]
     if plan.rule == "integer_range":
@@ -111,6 +115,8 @@ def expected(plan, args):
 
 
 def public_cases(plan):
+    if plan.rule in PROPERTIES:
+        return property_cases(plan.rule, 2) + ([[0]] if plan.rule in ("reject_negative", "idempotent_int") else [])
     if plan.rule == "less_equal":
         return [[2, 2], [1, 2], [3, 2]]
     if plan.rule == "integer_range":
@@ -118,20 +124,12 @@ def public_cases(plan):
     return [[plan.example], [[5, 5]]] if plan.example and plan.example != [5, 5] else [[[5, 5]], [[10, 20]]]
 
 
-def fresh_cases(plan, seed, excluded, focus="wide"):
+def fresh_cases(plan, seed, excluded, focus="wide", *, excluded_hashes=()):
     rng = random.Random(seed)
     cases = []
-    seen = {digest(row) for row in excluded}
+    seen = set(excluded_hashes) | {digest(row) for row in excluded}
     for index in range(64):
-        value = rng.randrange(1, 101) if focus == "near" and index < 6 else rng.randrange(10, 1000000)
-        if plan.rule == "less_equal":
-            args = [value + (index % 3 - 1), value]
-        elif plan.rule == "integer_range":
-            args = [(plan.lower - value, rng.randint(plan.lower, plan.upper), plan.upper + value)[index % 3]]
-        else:
-            args = [[value * 10 + 5, rng.randrange(100) * 10 + 5, index % 10]]
-            if index == 0 and focus == "near":
-                args = [[15, 15]]
+        args = sample(plan, rng, index, focus)
         if digest(args) not in seen:
             cases.append(args)
             seen.add(digest(args))

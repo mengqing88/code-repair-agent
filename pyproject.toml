@@ -33,6 +33,10 @@ dependencies = [
     "typing-extensions>=4.8,<5.0",
     "fastapi>=0.115,<1.0",
     "uvicorn>=0.30,<1.0",
+    "tree-sitter>=0.25,<0.26",
+    "tree-sitter-python>=0.23,<0.26",
+    "tree-sitter-javascript>=0.23,<0.26",
+    "tree-sitter-typescript>=0.23,<0.26",
 ]
 
 # 可选依赖分组：安装时选择对应组，才会额外安装这些工具。

@@ -1930,15 +1930,17 @@ class RepairRunner:
             if not result["code_evidence"]:
                 remaining_bytes = 100_000
                 from code_repair.language_support import is_code_path
-                for path in sorted(workspace.rglob("*")):
+                from code_repair.repository_graph import index_workspace
+                paths = [p for p in sorted(workspace.rglob("*")) if is_code_path(p) and p.is_file()
+                         and not any(part.startswith(".") or part in ("work", "node_modules", "__pycache__", "venv")
+                                     for part in p.relative_to(workspace).parts)]
+                graph = index_workspace(toolbox, state, [p.relative_to(workspace).as_posix() for p in paths])
+                result["repository_graph"] = graph
+                ranks = {name: i for i, name in enumerate(graph["paths"])}
+                for path in sorted(paths, key=lambda p: ranks.get(p.relative_to(workspace).as_posix(), 1000)):
                     if remaining_bytes <= 0:
                         break
-                    if not path.is_file() or not is_code_path(path):
-                        continue
                     relative = path.relative_to(workspace)
-                    if any(part.startswith(".") or part in ("work", "node_modules", "__pycache__", "venv")
-                           for part in relative.parts):
-                        continue
                     if path.stat().st_size <= remaining_bytes:
                         read_limit = remaining_bytes
                         data = toolbox.read_code(relative.as_posix(), max_bytes=read_limit)

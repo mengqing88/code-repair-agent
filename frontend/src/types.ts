@@ -10,6 +10,8 @@ interface VerificationBatch {
   failure?: { path: string; args: unknown[]; expected: unknown; actual: unknown } | null;
 }
 interface JointReport {
+  mutation?: {total: number; killed: number; before: number; survivors: string[]; added: number; score: number};
+  design_fallback?: string;
   completed_aspects?: string[];
   version?: number;
   reason?: string;
@@ -26,7 +28,7 @@ interface JointReport {
   size?: {files: number; added: number; removed: number};
   probes?: {id: string; kind: string}[];
   variants?: {label: string; status: string}[];
-  design?: {rationale: string};
+  design?: {rationale: string; engine?: string};
 }
 export interface TaskDraft {
   sourceType: SourceType;
@@ -133,6 +135,7 @@ export interface StructuredError {
 export type BudgetKind = "runtime" | "tokens" | "cost" | "tool_calls" | "request_retries" | "repair_attempts";
 
 export interface CaseMatch {
+  experience_stats?: {seen:number; used:number; wins:number; conflicts:number; posterior:number};
   case_id: string;
   revision: number;
   score: number;
@@ -174,6 +177,11 @@ export interface RepairTask {
     verification?: { rule: string };
     original_candidate?: { patch_diff: string; patch_hash: string };
     verification_history?: JointReport[];
+    repository_graph?: {paths:string[]; indexed:number; edges:string[][]; edge_count:number};
+    decisions?: {round:number; action:string; reason:string; patch_hash:string; width:number; review_reserve:number;
+      retrieval?: {mode?:string; accepted?:number | {pool:number; selected:number; weight:number; learned?:number}}}[];
+    competition?: {round:number; selected:number; qualified:boolean; differences:number;
+      candidates:{index:number; hash?:string; status:string; misses?:number; lines?:number}[]}[];
     task_id: string;
     status: string;
     diagnosis: string | null;

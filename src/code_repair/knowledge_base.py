@@ -13,6 +13,7 @@ try:
 except ImportError:  # Python < 3.11 can still use exact pins from requirements files.
     tomllib = None
 from collections import Counter
+from code_repair.experience_credit import credit_document, load_feedback
 # dataclass：组织不可变的知识库配置；datetime：记录案例写入时间。
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -481,6 +482,7 @@ def build_case_document(state: RepairState) -> str:
         "patch_diff": state["patch_diff"],
         "validation": validation,
         "review_decision": "accepted",
+        **credit_document(state),
         "patch_hash": state["patch_hash"],
         "applicable_conditions": state.get("applicable_conditions", []),
     }
@@ -511,6 +513,7 @@ def build_rejection_document(state: RepairState) -> str:
         "review_decision": "rejected",
         "outcome": "rejected",
         "review_reason": reason.strip(),
+        **credit_document(state),
         "source": state["source"],
         "retrieval_scope": _case_retrieval_scope({
             "source": state["source"], "patch_diff": state.get("patch_diff"),
@@ -1160,6 +1163,9 @@ class KnowledgeBase:
         table = self._table_for_outcome(outcome)
         connection = self._connect()
         try:
+            if selection is not None and selection.mode == "feedback" and outcome == "accepted":
+                selection.credit = load_feedback(connection, self._failure_table,
+                    lambda doc: _matches_retrieval_filters(doc, normalized_filters), selection.rule)
             rows = connection.execute(
                 f"SELECT case_id, document, embedding, dimension, revision, search_text, "
                 f"'{outcome}' AS outcome FROM {table} AS cases "

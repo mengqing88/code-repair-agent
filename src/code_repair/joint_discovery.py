@@ -21,8 +21,10 @@ def discover(root: Path, limit=1500):
         raise ValueError("需要仓库目录")
     modules, configs, tests, skipped = [], [], [], []
     tools = set()
+    from code_repair.repository_graph import rank, suggest
+    files = {}
     scanned = 0
-    for current, dirs, files in os.walk(root):
+    for current, dirs, filenames in os.walk(root):
         def safe(name):
             path = Path(current) / name
             if name.startswith(".") or path.is_symlink():
@@ -32,7 +34,7 @@ def discover(root: Path, limit=1500):
             except OSError:
                 return False
         dirs[:] = sorted(name for name in dirs if name not in SKIP and safe(name))
-        for name in sorted(files):
+        for name in sorted(filenames):
             if scanned >= limit:
                 break
             scanned += 1
@@ -40,6 +42,13 @@ def discover(root: Path, limit=1500):
             if not safe(name) or not path.is_file():
                 continue
             rel = path.relative_to(root).as_posix()
+            if (name.lower() == "readme.md" or path.suffix in (".py", ".js", ".ts", ".mjs", ".mts")
+                    or name.lower() in ("openapi.json", "openapi.yaml")) and len(files) < 100:
+                try:
+                    with path.open("rb") as stream:
+                        files[rel] = stream.read(32000).decode("utf-8-sig", errors="ignore")
+                except OSError:
+                    pass
             if name in MANIFESTS:
                 configs.append(rel)
                 if name == "tsconfig.json":
@@ -74,7 +83,8 @@ def discover(root: Path, limit=1500):
                 skipped.append(rel)
         if scanned >= limit:
             break
-    return {"candidates": modules, "manifests": configs, "tests": tests, "skipped": skipped,
+    return {"graph": rank(files, ""), "contracts": suggest(files),
+            "candidates": modules, "manifests": configs, "tests": tests, "skipped": skipped,
             "truncated": scanned >= limit, "host_missing": sorted(t for t in tools if not shutil.which(t)),
             "note": "仅为静态候选。请确认入口、修改范围、规则及测试后提交。宿主机检查不能证明容器环境可用。"}
 

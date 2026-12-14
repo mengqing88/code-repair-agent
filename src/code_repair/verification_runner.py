@@ -37,16 +37,39 @@ if data.get('service'):
             server.shutdown()
 else:
     fn = load(data['target'])
-    print('JOINT_RESULT=' + json.dumps([fn(*args) for args in data['inputs']], allow_nan=False))
+    def evaluate(args):
+        rule = data.get('property')
+        if rule == 'reject_negative':
+            try:
+                fn(*args)
+                return 'accepted'
+            except ValueError:
+                return 'rejected'
+        if rule in ('monotone_int', 'idempotent_int'):
+            a = fn(args[0])
+            b = fn(args[1] if rule == 'monotone_int' else a)
+            return type(a) is int and type(b) is int and (a <= b if rule == 'monotone_int' else a == b)
+        return fn(*args)
+    print('JOINT_RESULT=' + json.dumps([evaluate(args) for args in data['inputs']], allow_nan=False))
 """
 
 _NODE = """
 import { pathToFileURL } from 'node:url';
-const {target, inputs, url} = JSON.parse(process.argv[1]);
+const {target, inputs, url, property} = JSON.parse(process.argv[1]);
 const module = await import(pathToFileURL(target.path).href);
 const fn = module[target.function] ?? module.default?.[target.function];
 const results = [];
-for (const args of inputs) results.push(await fn(...(url ? [url, ...args] : args)));
+const call = (...args) => fn(...(url ? [url, ...args] : args));
+for (const args of inputs) {
+  if (property === "reject_negative") {
+    try { await call(...args); results.push("accepted"); }
+    catch (e) { if (!(e instanceof RangeError)) throw e; results.push("rejected"); }
+  } else if (property === "idempotent_int" || property === "monotone_int") {
+    const a = await call(args[0]);
+    const b = await call(property === "monotone_int" ? args[1] : a);
+    results.push(Number.isSafeInteger(a) && Number.isSafeInteger(b) && (property === "monotone_int" ? a <= b : a === b));
+  } else results.push(await call(...args));
+}
 console.log("JOINT_RESULT=" + JSON.stringify(results));
 """
 
@@ -111,6 +134,8 @@ def module_checks(toolbox, root, plan, deadline):
 
 def run_target(toolbox, root, plan, target, inputs, timeout):
     data = {"target": target.model_dump(), "inputs": inputs}
+    if plan.rule in ("reject_negative", "monotone_int", "idempotent_int"):
+        data["property"] = plan.rule
     if target.via_http:
         data["service"] = plan.service.model_dump()
     encoded = json.dumps(data, separators=(",", ":"))
@@ -169,7 +194,7 @@ def check_batch(toolbox, root, plan, inputs, deadline):
         report["output_hash"] = digest(values)
         for args, actual in zip(inputs, values):
             wanted = expected(plan, args)
-            if type(actual) is not type(wanted) or actual != wanted:
+            if type(actual) is not type(wanted) or digest(actual) != digest(wanted):
                 report["status"] = "failed"
                 failures.append({"path": target.path, "function": target.function, "http": target.via_http,
                                  "args": args, "expected": wanted,

@@ -189,6 +189,10 @@ class RepairState(TypedDict):
     # agent_messages：代理之间的结构化交接记录；不把自然语言对话作为调度协议。
     agent_messages: NotRequired[list[dict[str, object]]]
     experience_retrieval_pending: NotRequired[bool]
+    repository_graph: NotRequired[dict]
+    decisions: NotRequired[list[dict]]
+    competition: NotRequired[list[dict]]
+    feedback_history: NotRequired[list[dict]]
     retrieval_profile: NotRequired[dict]
     retrieval_failures: NotRequired[int]
     verification: NotRequired[dict]
@@ -274,6 +278,7 @@ def create_initial_state(
         "validation": None,
         "adversarial_review": None,
         "attempt_count": 0,
+        "decisions": [],
         "elapsed_seconds": 0.0,
         "remaining_budget": {
             "seconds": float(remaining_seconds),

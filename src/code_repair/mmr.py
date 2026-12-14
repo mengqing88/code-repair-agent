@@ -20,6 +20,8 @@ class Selection:
     failures: int = 0
     previous: dict = field(default_factory=dict)
     budget: int = 6144
+    rule: str | None = None
+    credit: dict = field(default_factory=dict)
     metrics: dict = field(default_factory=dict, init=False)
 
     def __post_init__(self):
@@ -62,7 +64,7 @@ def plan_for(state, mode, outcome):
         role = "diagnosis" if failed else "repair"
     else:
         role = "exploration" if failed and state.get("known_cases") else "review"
-    return Selection(mode, role, kind, failed, previous, budget)
+    return Selection(mode, role, kind, failed, previous, budget, plan.get("rule"))
 
 
 def review_hints(state):
@@ -140,6 +142,8 @@ def select(rows, vectors, limit, policy):
         value = weight*relevance[key] - (1-weight)*redundancy[key]
         if feedback:
             prior = (key, pool[i]["revision"])
+            if prior in policy.credit:
+                value += policy.credit[prior]["bonus"] - .02
             if prior in policy.previous:
                 # Exposure during a failed attempt is weak evidence, not a permanent rejection.
                 value -= {"applicable": .20, "rejected": .25}.get(policy.previous[prior], .08)
@@ -173,4 +177,9 @@ def select(rows, vectors, limit, policy):
             chosen.append(row)
             spent += cost
         policy.metrics.update(selected=len(chosen), estimated_token_bound=spent)
+    for row in chosen:
+        stat = policy.credit.get((row["case_id"], row.get("revision")))
+        if stat:
+            row["experience_stats"] = stat
+    policy.metrics["learned"] = sum("experience_stats" in row for row in chosen)
     return chosen

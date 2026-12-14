@@ -155,8 +155,15 @@ class ProgressStore:
             return []
         with self.connect() as db:
             rows = db.execute(
-                f"SELECT payload FROM tasks WHERE {DISPATCH_READY} ORDER BY rowid LIMIT ?",
-                (limit,),
+                f"""SELECT payload FROM (
+                        SELECT rowid AS sequence, payload FROM tasks WHERE {DISPATCH_READY}
+                        ORDER BY rowid LIMIT ?
+                    ) ORDER BY sequence - CASE
+                        WHEN json_extract(payload, '$.review') IS NOT NULL THEN 6
+                        WHEN json_extract(payload, '$.state.fixed_candidate') IS NOT NULL THEN 4
+                        WHEN json_extract(payload, '$.state.validation.passed') = 1 THEN 2
+                        ELSE 0 END, sequence LIMIT ?""",
+                (limit + 6, limit),
             )
             return [json.loads(row[0]) for row in rows]
 

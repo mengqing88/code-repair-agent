@@ -162,7 +162,13 @@ class SourceReplacement(Contract):
         return self
 
 
+class AlternativePatch(Contract):
+    diagnosis: str = Field(min_length=1, max_length=2000)
+    patch_diff: str = Field(min_length=1, max_length=100000)
+
+
 class PatchProposal(ClarifiableContract):
+    alternatives: list[AlternativePatch] = Field(default_factory=list, max_length=2)
     diagnosis: str
     patch_diff: str = ""
     # 仅当服务端已定位到具体失败文件时允许；由程序在固定基线上重建完整候选。
@@ -174,7 +180,7 @@ class PatchProposal(ClarifiableContract):
         representations = sum((bool(self.patch_diff.strip()), bool(self.fragment_patch.strip()),
                                self.replacement is not None))
         if self.clarification_required:
-            if self.diagnosis.strip() or representations:
+            if self.diagnosis.strip() or representations or self.alternatives:
                 raise ValueError("需要澄清时诊断和补丁必须为空")
         elif not self.diagnosis.strip() or representations != 1:
             raise ValueError("须提供诊断，并从完整补丁、片段更正和精确替换中选择一种")

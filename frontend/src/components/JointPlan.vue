@@ -8,9 +8,26 @@ const options = [
   ["integer_range", "整数闭区间 · 输入值 → 布尔值"],
   ["ask_discount", "优惠 10% · 运行时确认取整方式"],
   ["order_discount", "整单优惠 10% · 金额数组 → 优惠分"],
-  ["item_discount", "逐件优惠 10% · 金额数组 → 优惠分"]
+  ["item_discount", "逐件优惠 10% · 金额数组 → 优惠分"],
+  ["sort_ascending", "整数数组升序 · 保留重复项"],
+  ["unique_stable", "整数数组去重 · 保留首次出现顺序"],
+  ["json_roundtrip", "JSON 往返 · 内容与类型保持一致"],
+  ["idempotent_int", "整数幂等 · 重复执行结果不变"],
+  ["monotone_int", "整数单调不减 · 输入增大时结果不减"],
+  ["reject_negative", "负数拒绝 · Python ValueError 或 JS/TS RangeError"]
 ];
 const plan = computed(() => draft.value.verification);
+const suggestions = computed(() => {
+  const text = [draft.value.errorReport, draft.value.codeText].join("\n").slice(0, 32000);
+  const rules: Record<string, RegExp> = {
+    sort_ascending: /升序|ascending|sorted\(/i, unique_stable: /保序去重|稳定去重|stable[_ ]unique/i,
+    json_roundtrip: /json.{0,20}(往返|round.?trip)/i, idempotent_int: /幂等|idempotent/i,
+    monotone_int: /单调不减|non.?decreasing|monotone/i, reject_negative: /负数.{0,12}(报错|拒绝|异常)|reject.negative/i,
+    less_equal: /不超过|at most/i, integer_range: /闭区间|inclusive range/i,
+    order_discount: /整单.{0,8}(折扣|取整|优惠)/, item_discount: /逐件.{0,8}(折扣|取整|优惠)/
+  };
+  return options.filter(([id]) => rules[id]?.test(text)).map(([, label]) => label.split(" · ")[0]);
+});
 const paths = computed(() => (draft.value.projectFiles || []).map(f => f.path).filter(p => /\.(py|[cm]?[jt]s)$/.test(p)));
 const http = computed(() => plan.value?.targets.some(t => t.via_http));
 const hasTs = computed(() => plan.value?.targets.some(t => t.language === "typescript"));
@@ -56,6 +73,7 @@ function sync() {
 <template>
   <div class="field joint-plan">
     <label for="joint-rule">联合验证（可选）</label>
+    <p v-if="suggestions.length" class="input-hint">报告或代码中可能涉及{{ suggestions.join("、") }}。{{ suggestions.length > 1 ? "存在多条线索，请核对实际需求。" : "请核对规则后手动选择。" }}</p>
     <select id="joint-rule" :value="plan?.rule || ''" @change="choose">
       <option value="">关闭</option>
       <option v-for="[id, label] in options" :key="id" :value="id">{{ label }}</option>

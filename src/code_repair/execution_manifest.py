@@ -34,7 +34,7 @@ SETTING_NAMES = (
     "REPAIR_DOCKER_IMAGE", "REPAIR_DOCKER_IMAGES", "QDRANT_URL",
     "QDRANT_COLLECTION", "QDRANT_TIMEOUT_SECONDS", "CROSS_ENCODER_BACKEND",
     "CROSS_ENCODER_ONNX_PATH", "CROSS_ENCODER_PROVIDER", "CROSS_ENCODER_THREADS", "CROSS_ENCODER_CANDIDATES",
-    "REPAIR_MMR_MODE",
+    "REPAIR_MMR_MODE", "REPAIR_CANDIDATES", "REPAIR_TEST_DESIGN", "REPAIR_FAST_MODEL",
 )
 CREDENTIAL_NAMES = ("CHAT_API_KEY", "EMBEDDING_API_KEY", "API_KEY", "QDRANT_API_KEY", "REPAIR_COORDINATION_DB_URL")
 
@@ -92,6 +92,11 @@ def _settings_and_mcp():
     effective = lambda name: (os.getenv(name) or local.get(name) or "").strip()
     values = {name: effective(name) for name in SETTING_NAMES}
     from code_repair.mmr import MODES
+    values["REPAIR_CANDIDATES"] = values["REPAIR_CANDIDATES"] or "2"
+    values["REPAIR_TEST_DESIGN"] = values["REPAIR_TEST_DESIGN"].lower() or "model"
+    if (values["REPAIR_CANDIDATES"] not in {"1", "2", "3"}
+            or values["REPAIR_TEST_DESIGN"] not in {"model", "local", "auto"}):
+        raise Fault("invalid_policy", "候选数量或测试设计策略无效", category="configuration")
     values["REPAIR_MMR_MODE"] = values["REPAIR_MMR_MODE"].lower() or "on_failure"
     if values["REPAIR_MMR_MODE"] not in (*MODES, "on_failure"):
         raise Fault("invalid_mmr_mode", "REPAIR_MMR_MODE 无效", category="configuration")

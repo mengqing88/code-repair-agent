@@ -2,6 +2,7 @@
 import { computed, ref } from "vue";
 import type { RepairTask, ReviewRecord } from "../types";
 import AppIcon from "./AppIcon.vue";
+import DecisionTrail from "./DecisionTrail.vue";
 const props = defineProps<{ task: RepairTask; busy: boolean }>();
 const emit = defineEmits<{ reviewed: [decision: ReviewRecord["decision"], reason: string] }>();
 const activeTab = ref<"patch" | "evidence" | "tests">("patch");
@@ -57,6 +58,7 @@ function downloadPatch() {
         <p v-for="r in accounting.receipts" :key="r.request_id">{{ r.role }} {{ r.request_id.slice(0,8) }} · 第 {{ r.attempt + 1 }} 次尝试 · {{ r.status }} · {{ r.tokens }} Token · {{ r.status === 'rejected' ? '请求被拒绝，未占用预留' : r.complete ? '已核对' : meterIssues[r.usage_issue ?? ''] ?? '用量未确认' }}</p>
       </details>
     </section>
+    <DecisionTrail v-if="task.state.decisions?.length" :task="task" />
     <section v-if="latest" class="joint">
       <strong>{{ latest.rule === 'patch_review' ? '补丁审查' : '联合验证 · ' + latest.rule }}</strong>
       <div class="decision-grid">
@@ -66,6 +68,9 @@ function downloadPatch() {
       </div>
       <details v-for="(row, index) in task.state.verification_history" :key="index" :open="row === latest">
         <summary>第 {{ index + 1 }} 轮 · {{ row.patch_hash.slice(0, 10) }} · {{ labels[row.status] }}</summary>
+        <p v-if="row.mutation">契约变异体识别 {{ row.mutation.killed }}/{{ row.mutation.total }} · 抽检前 {{ row.mutation.before }} · 追加输入 {{ row.mutation.added }}
+          <span v-if="row.mutation.survivors.length">仍未识别 {{ row.mutation.survivors.join("、") }}</span></p>
+        <p v-if="row.design?.engine === 'local'">程序独立生成测试 · {{ row.design_fallback || "使用已确认的契约" }}</p>
         <p v-if="row.completed_aspects">已保存 {{ row.completed_aspects.length }}/3 项审查记录。复验时重新运行固定测试，核对候选与源码后继续。</p>
         <p v-if="row.design">{{ row.design.rationale }}</p>
         <p v-if="row.violation">{{ row.violation.source === 'independent' ? '独立抽检' : '已知用例' }} · {{ row.violation.repeated ? '缺陷复发' : '首次发现' }} · 首次候选 {{ row.violation.first_patch.slice(0,10) }} · 基线 {{ labels[row.violation.baseline ?? ''] ?? '未核实' }}</p>
@@ -109,6 +114,7 @@ function downloadPatch() {
       <section v-if="task.state.case_matches?.length" class="case-match-list" aria-label="历史修复案例适用性判断">
         <span class="eyebrow">历史修复经验</span>
         <article v-for="item in task.state.case_matches" :key="`${item.case_id}@${item.revision}`" class="case-match">
+          <p v-if="item.experience_stats">历史召回 {{ item.experience_stats.seen }} 次 · 采用 {{ item.experience_stats.used }} 次 · 采用后通过审核 {{ item.experience_stats.wins }} 次</p>
           <div class="case-match-heading">
             <strong class="mono">{{ item.case_id }}@{{ item.revision }}</strong>
             <span class="badge" :class="item.decision === 'applicable' ? 'green' : item.decision === 'rejected' ? 'red' : 'amber'">

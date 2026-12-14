@@ -1691,6 +1691,11 @@ class RepairToolbox:
         return {"code_evidence": evidence, **experience}
 
     def retrieve_experience_for_state(self, state: RepairState) -> dict[str, object]:
+        from code_repair.llm_client import embedding_window
+        with embedding_window():
+            return self._retrieve_experience(state)
+
+    def _retrieve_experience(self, state: RepairState) -> dict[str, object]:
         source = state["source"]
         matches: list[dict[str, object]] = []
         failures: list[dict[str, object]] = []
@@ -2115,12 +2120,14 @@ class RepairToolbox:
                     route_reason = "model_assesses_evidence"
                 trace("patch.route", "selected", decision="final_only" if direct else "allow_model_tool_selection",
                       details={"source": "rules", "reason": route_reason})
+                from code_repair.repair_strategy import expand, compete
+                evidence = expand(self, state, evidence)
                 context = current()
                 review = context.stage_policy.stage(STAGE_REVIEW) if context and context.stage_policy else None
                 reserve = review.reserved_seconds if review else 0.0
                 with stage_scope("patch_proposal", state["remaining_budget"]["seconds"],
                                  DEFAULT_MAX_OUTPUT_TOKENS, 10, reserved_seconds=reserve):
-                    return llm_propose_patch(
+                    proposal = llm_propose_patch(
                         {**state, "external_tool_receipts": receipts, "code_evidence": evidence},
                         tool_definitions=definitions,
                         tool_executor=None if direct else execute_tool,
@@ -2130,6 +2137,8 @@ class RepairToolbox:
                         external_write=self.mcp_client.is_external_write,
                         build_replacement=self.build_replacement,
                     )
+                return compete(self, state, dict(proposal),
+                               state["remaining_budget"]["seconds"] - (time.monotonic()-started))
             finally:
                 try:
                     if used_mcp_tool and self.checkpoint_revision is not None:
