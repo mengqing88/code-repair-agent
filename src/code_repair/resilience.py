@@ -127,6 +127,7 @@ class Execution:
     receipts: list[dict] = field(default_factory=list)
     request_meta: dict = field(default_factory=dict)
     expand_from: int = 0
+    review_reserve: int = 0
     on_meter: Callable | None = None
     events: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
@@ -168,7 +169,12 @@ class Execution:
         meta.update(request_id=uuid4().hex, reserved_tokens=tokens, reserved_yuan=cost,
                     wire=meta.get("wire", 0) + 1)
         if self.on_meter:
-            self.on_meter("sending", dict(meta))
+            try:
+                self.on_meter("sending", dict(meta))
+            except Exception:
+                # No transport ran. A veto must not create an unmatched receipt.
+                meta.pop("request_id", None)
+                raise
 
     def reconcile(self, request_id, *, input_tokens, output_tokens, cost):
         """Apply a trusted late receipt once, including after recovery."""
@@ -759,6 +765,8 @@ def call_with_retry(operation, call, *, classify, replay_safe, parameters=None, 
                 # A failure decoding a response after sending is not a provider rejection.
                 unknown = True
             status = "unknown" if unknown else "rejected"
+            review_unknown = (unknown and ctx and pacer and ctx.request_meta.get("request_id")
+                              and ctx.request_meta.get("role") in {"PatchReview", "ReviewCheck"})
             if ctx and pacer:
                 ctx.finish_wire(status, error=fault.code)
             if ctx and unknown:
@@ -779,7 +787,7 @@ def call_with_retry(operation, call, *, classify, replay_safe, parameters=None, 
             delay = fault.retry_after or 0.0
             if not limited:
                 delay = max(jitter(0, min(8.0, 0.5 * 2**attempt)), delay)
-            retry = (fault.category == "transient" and fault.retryable and replay_safe
+            retry = (not review_unknown and fault.category == "transient" and fault.retryable and replay_safe
                      and attempt < max_retries and _wait_budget(local_deadline) > delay + 0.05
                      and not fault.details.get("not_sent"))
             trace(operation, "retry" if retry else "failed", call_id=call_id, attempt=attempt,

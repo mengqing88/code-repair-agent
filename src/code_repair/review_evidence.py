@@ -68,14 +68,14 @@ def _run_once(code, source_dir, work_dir, backend, timeout):
                         stdout_tail="", stderr_tail=f"{type(error).__name__}: {error}"[:PROBE_LOG_LIMIT])
     stdout = str(execution.get("stdout") or "")
     stderr = str(execution.get("stderr") or "")
-    observed = COUNTEREXAMPLE_MARKER in stdout
+    observed = any(line.strip() == COUNTEREXAMPLE_MARKER for line in stdout.splitlines())
     timed_out = bool(execution.get("timed_out"))
     returncode = execution.get("returncode")
     if timed_out:
         status = "timeout"
-    elif observed:
+    elif observed and returncode == 0:
         status = "counterexample"
-    elif returncode == 0:
+    elif returncode == 0 and COUNTEREXAMPLE_MARKER not in stdout:
         status = "passed"
     else:
         # 非零退出但没有标记：更像环境或导入失败，不能据此认定反例成立。

@@ -203,6 +203,8 @@ class RepairState(TypedDict):
     known_cases: NotRequired[list]
     required_probes: NotRequired[list[dict]]
     original_candidate: NotRequired[dict]
+    failed_candidates: NotRequired[list[dict]]
+    best_candidate: NotRequired[dict | None]
     fixed_candidate: NotRequired[str | None]
     review_checkpoint: NotRequired[dict | None]
 

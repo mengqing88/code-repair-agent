@@ -176,6 +176,8 @@ export interface RepairTask {
   state: {
     verification?: { rule: string };
     original_candidate?: { patch_diff: string; patch_hash: string };
+    best_candidate?: { patch_diff: string; patch_hash: string; round: number; level: "fixed" | "modules" | "verified" } | null;
+    failed_candidates?: { patch_hash: string; reason: string; round: number }[];
     verification_history?: JointReport[];
     repository_graph?: {paths:string[]; indexed:number; edges:string[][]; edge_count:number};
     decisions?: {round:number; action:string; reason:string; patch_hash:string; width:number; review_reserve:number;

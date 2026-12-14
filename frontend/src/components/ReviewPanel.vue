@@ -11,6 +11,12 @@ const reason = ref("");
 const error = ref("");
 const latest = computed(() => props.task.state.verification_history?.at(-1));
 const accounting = computed(() => props.task.state.accounting);
+const retained = computed(() => props.task.state.best_candidate);
+const levels = { fixed: "固定测试通过", modules: "模块验证通过", verified: "完整验证通过" };
+const failureLabels: Record<string, string> = {
+  patch_invalid: "补丁格式或应用失败", fixed_tests: "固定测试未通过", static: "静态规则拦截",
+  executed: "反例已复现", joint: "联合验证或历史反例未通过",
+};
 const meterIssues: Record<string, string> = {missing_split: "缺少分项", total_mismatch: "总数不符", empty_usage: "用量为空"};
 const lastFailure = computed(() => [...(props.task.state.verification_history ?? [])].reverse().find(r => r.violation)?.violation);
 const nextStep = computed(() => {
@@ -21,7 +27,11 @@ const nextStep = computed(() => {
   if (props.task.state.status === "failed" || props.task.state.status === "budget_exceeded") return "已停止，查看失败原因";
   return "等待当前轮次完成";
 });
-const verified = computed(() => props.task.state.validation?.passed && (!props.task.state.verification ||
+const verified = computed(() => props.task.state.validation?.passed &&
+  props.task.state.validation.patch_hash === props.task.state.patch_hash &&
+  latest.value?.status !== "incomplete" &&
+  !["budget_exceeded", "failed", "needs_input"].includes(props.task.state.status) &&
+  (!props.task.state.verification ||
   (latest.value?.version === 2 && latest.value?.patch_hash === props.task.state.patch_hash && latest.value?.status === "passed")));
 const labels: Record<string, string> = {
   passed: "通过", failed: "发现反例", incomplete: "部分验证", unavailable: "无法运行", timeout: "超时"
@@ -59,6 +69,20 @@ function downloadPatch() {
       </details>
     </section>
     <DecisionTrail v-if="task.state.decisions?.length" :task="task" />
+    <section v-if="retained || task.state.failed_candidates?.length" class="candidate-history">
+      <details v-if="retained">
+        <summary>已保留第 {{ retained.round }} 轮候选 · {{ retained.patch_hash.slice(0,10) }} · {{ levels[retained.level] }}</summary>
+        <p>{{ retained.patch_hash === task.state.patch_hash ? "与当前补丁相同。" : "供对照，不可直接批准历史版本。" }}
+          {{ retained.level !== "verified" ? "验证尚未完成，不可直接采用。" : task.review ? "已提交人工决定。" : "仍需人工审核。" }}</p>
+        <pre v-if="retained.patch_hash !== task.state.patch_hash">{{ retained.patch_diff }}</pre>
+      </details>
+      <details v-if="task.state.failed_candidates?.length">
+        <summary>已排除 {{ task.state.failed_candidates.length }} 份补丁</summary>
+        <p v-for="row in task.state.failed_candidates" :key="row.patch_hash">
+          第 {{ row.round }} 轮 · {{ row.patch_hash.slice(0,10) }} · {{ failureLabels[row.reason] ?? row.reason }}
+        </p>
+      </details>
+    </section>
     <section v-if="latest" class="joint">
       <strong>{{ latest.rule === 'patch_review' ? '补丁审查' : '联合验证 · ' + latest.rule }}</strong>
       <div class="decision-grid">
@@ -195,6 +219,10 @@ function downloadPatch() {
 .decision-grid b { font-size: 14px; line-height: 1.55; }
 .meter { margin: 12px 0; font-size: 14px; overflow-wrap: anywhere; }
 .meter summary { cursor: pointer; }
+.candidate-history { margin: 12px 0; padding: 12px 16px; border-left: 3px solid #689b96; font-size: 14px; overflow-wrap: anywhere; }
+.candidate-history details + details { margin-top: 10px; }
+.candidate-history summary { cursor: pointer; font-weight: 600; }
+.candidate-history pre { overflow: auto; max-height: 22rem; }
 .joint { border: 1px solid #8798a655; border-radius: 12px; padding: 16px; overflow-wrap: anywhere; }
 .joint details { margin-top: 12px; font-size: 14px; }
 .joint summary { cursor: pointer; font-weight: 600; }

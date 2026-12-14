@@ -112,7 +112,11 @@ def limit_request_budget(request, settings, *, force_compaction=False, optional_
     output_limit = window_output_limit
     limiting_kind = "tokens"
     if context.max_tokens is not None:
-        output_limit = min(output_limit, context.max_tokens - used_tokens - input_ceiling)
+        available_output = context.max_tokens - used_tokens - input_ceiling
+        # Reserve review capacity across the entire proposal/tool loop. Do not
+        # starve a small request when its input already consumed that reserve.
+        reserve = min(context.review_reserve, max(0, available_output - 1024))
+        output_limit = min(output_limit, available_output - reserve)
     if context.max_cost is not None:
         available = context.max_cost - context.cost - context.held("held_yuan")
         if context.held("held_yuan") and available <= 0:

@@ -216,8 +216,9 @@ def joint_review(state, toolbox, call=None, *, independent=True, seed_key=None):
     progress = {}
     state = {**state, "_review_progress": progress}
     result = review_patch(state, toolbox, call) if call else review_patch(state, toolbox)
-    if not state.get("verification"):
-        return result
+    if result["approved"] and progress.get("checks"):
+        result["resume_checks"] = progress
+    rule = (state.get("verification") or {}).get("rule", "patch_review")
     probes = list(state.get("required_probes", []))
     for item in result.get("checks", []):
         if (item.get("evidence") or {}).get("kind") == "executed" and item.get("probe") and item["probe"] not in probes:
@@ -227,7 +228,7 @@ def joint_review(state, toolbox, call=None, *, independent=True, seed_key=None):
         checks = result.get("checks", [])
         if checks and not any((c.get("evidence") or {}).get("kind") in {"executed", "static"} for c in checks):
             result["joint"] = {"status": "incomplete", "reason": "unconfirmed_review",
-                               "rule": state["verification"]["rule"], "patch_hash": state["patch_hash"],
+                               "rule": rule, "patch_hash": state["patch_hash"],
                                "known_cases": state.get("known_cases", [])}
         return result
     receipts = []
@@ -239,10 +240,14 @@ def joint_review(state, toolbox, call=None, *, independent=True, seed_key=None):
             status = "failed" if receipt["kind"] == "executed" else "incomplete"
             message = "已确认的审查反例再次出现" if status == "failed" else "无法完成历史反例复验"
             result.update(approved=False, summary=message, findings=[message],
-                          joint={"status": status, "rule": state["verification"]["rule"],
+                          joint={"status": status, "rule": rule,
                                  "patch_hash": state["patch_hash"], "known_cases": state.get("known_cases", []),
                                  "probes": receipts})
             return result
+    if not state.get("verification"):
+        if receipts:
+            result["regression_probes"] = receipts
+        return result
     try:
         report, usage = verify_candidate(state, toolbox, call or ask_model_with_usage,
                                          independent=independent, seed_key=seed_key)

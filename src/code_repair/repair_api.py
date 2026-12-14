@@ -2285,6 +2285,20 @@ class RepairRunner:
                               "reserved_tokens": max(0, context.max_tokens - context.tokens),
                               "reserved_cost": max(0, context.max_cost - context.cost)})
             elif event == "unknown":
+                # A completed text-only review attempt cannot leave a tool write in flight.
+                # Retire only the matching wire reservation, still charged via accounting.
+                receipt = context.receipts[-1] if context.receipts else {}
+                if (operation in {"model.responses", "model.chat_completions"}
+                        and receipt.get("operation") == operation and receipt.get("status") == "unknown"
+                        and receipt.get("call_id") == context.request_meta.get("call_id")
+                        and receipt.get("attempt") == context.request_meta.get("attempt")
+                        and receipt.get("role") in {"PatchReview", "ReviewCheck"}
+                        and receipt.get("held_tokens", 0) > 0
+                        and receipt.get("held_tokens") == receipt.get("reserved_tokens")
+                        and context.active_request == identifier):
+                    task["progress"]["pending_calls"] = [e for e in calls if e["id"] != identifier]
+                    self.store.account(task, context)
+                    return
                 for entry in calls:
                     if entry["id"] == identifier:
                         entry["status"] = "unknown"

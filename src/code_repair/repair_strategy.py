@@ -11,6 +11,7 @@ from time import monotonic
 
 from code_repair.resilience import digest, trace
 from code_repair.runtime_config import setting
+from code_repair.candidate_history import blocked, fingerprint
 
 
 def decide(state):
@@ -26,7 +27,8 @@ def decide(state):
     complex_task = len(targets) > 1 or bool(plan.get("service"))
     if scarce:
         action, reason = "conserve", "预留完整验证所需时间和输出额度"
-    elif violation.get("repeated") or state.get("attempt_count", 0) >= 2:
+    elif ((state.get("error_info") or {}).get("code") == "repeated_candidate"
+          or violation.get("repeated") or state.get("attempt_count", 0) >= 2):
         action, reason = "change_hypothesis", "已有修复未消除错误，改查其他根因"
     elif state.get("retrieval_failures") or conflict:
         action, reason = "reconsider", "依据失败证据重新评估历史经验"
@@ -93,8 +95,7 @@ def compete(box, state, result, seconds):
     seed = digest(["comparison", state["task_id"], state["attempt_count"]])
     probes = fresh_cases(plan, seed, known)
     inputs = known + probes
-    seen = {row["patch_hash"] for row in state.get("verification_history", [])
-            if row.get("status") == "failed" and row.get("patch_hash")}
+    seen = set()
     box._ensure_test_protection(seconds)
     rows, eligible, outputs = [], [], []
     jobs = []
@@ -107,10 +108,11 @@ def compete(box, state, result, seconds):
             continue
         key = hashlib.sha256(patch.encode()).hexdigest()
         row["hash"] = key
-        if key in seen:
+        signature = fingerprint(patch)
+        if signature in seen or blocked(state, patch, key):
             row["status"] = "duplicate"
             continue
-        seen.add(key)
+        seen.add(signature)
         jobs.append((index, patch, key))
 
     def screen(patch):
@@ -156,6 +158,12 @@ def compete(box, state, result, seconds):
         if winner:
             result.update(patch_diff=patch, patch_hash=key,
                           diagnosis=extras[winner-1]["diagnosis"])
+    elif rows[0]["status"] == "duplicate":
+        viable = [(rows[index].get("misses", float("inf")), index, patch, key)
+                  for index, patch, key in jobs if rows[index]["status"] not in ("invalid", "timeout")]
+        if viable:
+            _, winner, patch, key = min(viable)
+            result.update(patch_diff=patch, patch_hash=key, diagnosis=extras[winner-1]["diagnosis"])
     report = {"candidates": rows, "selected": winner+1, "round": state["attempt_count"]+1,
               "qualified": bool(eligible), "input_hashes": [digest(a) for a in probes],
               "differences": sum(len(set(group)) > 1 for group in zip(*outputs)) if outputs else 0}
