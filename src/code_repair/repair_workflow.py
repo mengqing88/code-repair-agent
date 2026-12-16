@@ -299,6 +299,9 @@ def _proposal_limit(state, prompt):
         return min(8192, max(512, state["remaining_budget"]["tokens"] - policy["review_reserve"]))
     if policy.get("width", 1) > 1:
         return min(24576, max(8192, state["remaining_budget"]["tokens"]-policy["review_reserve"]))
+    budget = state.get("remaining_budget") or {}
+    if len(paths) >= 2 and budget.get("tokens", 0) >= 100000 and budget.get("seconds", 0) >= 360:
+        return 32768 if len(paths) >= 3 else 24576
     if len(paths) >= 3 or len(prompt) >= 32000:
         return 24576
     if len(paths) >= 2 or len(prompt) >= 12000 or state.get("patch_correction_scope"):
@@ -400,6 +403,8 @@ def llm_propose_patch(
     # json.dumps() 将字典编码为 JSON；ensure_ascii=False 保留中文，default=str 处理路径等可转字符串值。
     prompt = (
         ("你是多语言代码缺陷修复助手。按 confirmed_contract 同步修复有关模块，required_cases 必须通过。"
+         "逐个核对报告中的业务入口及边界，不能只修包装函数。neutral_insertions 要求在指定列表插入 item 前后返回值相同。"
+         "直接给出最小修复，避免反复推演或复述题意。"
          "less_equal 表示不超过上限，integer_range 表示闭区间，折扣指 10% 优惠金额按分四舍五入。"
          if state.get("verification") else "你是 Python 代码缺陷修复助手。")
         + ("本轮可按不同根因生成独立的备选修复。alternatives 数组最多包含"

@@ -28,6 +28,8 @@ CHAT_API_STYLE=chat_completions
 
 使用 Responses 接口时将 `CHAT_API_STYLE` 设为 `responses`。模型参数、结构化输出及超时配置见 [模型配置示例](deploy/model.env.example)。
 
+对需要长时间生成补丁或审查结果的模型，可在环境变量中设置 `CHAT_LONG_REQUEST_TIMEOUT_SECONDS=420`。当调用方明确请求至少 8192 个输出 Token，且阶段输出上限允许时，客户端才使用这项配置。取值为 1–600 秒，未设置时沿用普通超时。长请求的总重试窗口取普通超时两倍与长请求超时中的较大值。任务与阶段剩余时间仍会限制实际等待，长请求可能用完整个重试窗口。超时且用量不明时继续预留预算。
+
 Windows 上完成上述安装和前端构建后，双击根目录的 `Start-Workbench.cmd` 即可启动 Docker Desktop（如果尚未运行）、等待 Linux Engine 就绪、启动服务并打开工作台。Docker 最多等待 120 秒，未就绪时工作台不会启动。服务已经运行时直接打开页面。服务运行期间保留启动窗口，按 `Ctrl+C` 停止服务。也可用以下命令启动服务。
 
 ```powershell
@@ -85,6 +87,18 @@ uv run --frozen --no-sync code-repair --help
 ## 联合验证与反例复测
 
 在工作台选择“联合验证”，填写每个入口的仓库相对路径和导出函数。CLI 可用 `--verification contract.json`，创建任务 API 可将同一对象作为 `verification` 字段提交。留空沿用单任务流程。主项目仍需要可复现的错误报告和固定测试，非 Python 主项目还要提供项目要求的复现与测试命令。
+
+若业务函数接受列表，且已确认某种元素不会改变结果，可通过 CLI 或 API 在验证契约中加入 `neutral_insertions`。例如，首个目标模块的 `total(scale, items)` 应忽略金额为零的条目，可增加以下字段。
+
+```json
+{
+  "neutral_insertions": [
+    {"target_index": 0, "function": "total", "args": [2, [3, 5]], "argument_index": 1, "item": 0}
+  ]
+}
+```
+
+两个索引都从 0 开始。目标沿用 `targets` 中模块的路径、语言和调用方式。每项检查比较原始输入和在列表开头、中间、末尾插入元素后的返回值，重复输入只执行一次。最多配置 8 项。请使用可重复执行且结果确定的函数。仅在业务约定明确时启用，验证通过只说明这些输入满足该关系，仍需完成审查与独立验证。
 
 例如，服务端和客户端必须对“耗时不超过上限”给出一致判断。下面的配置要求三个函数对同一组输入返回布尔值。
 

@@ -165,7 +165,7 @@ def run_target(toolbox, root, plan, target, inputs, timeout):
         return values
 
 
-def check_batch(toolbox, root, plan, inputs, deadline):
+def check_batch(toolbox, root, plan, inputs, deadline, *, compare_first=False):
     reports, failures = [], []
     for target in plan.targets:
         report = {"path": target.path, "function": target.function, "http": target.via_http,
@@ -193,12 +193,17 @@ def check_batch(toolbox, root, plan, inputs, deadline):
         report["status"] = "passed"
         report["output_hash"] = digest(values)
         for args, actual in zip(inputs, values):
-            wanted = expected(plan, args)
+            wanted = values[0] if compare_first else expected(plan, args)
             if type(actual) is not type(wanted) or digest(actual) != digest(wanted):
                 report["status"] = "failed"
                 failures.append({"path": target.path, "function": target.function, "http": target.via_http,
-                                 "args": args, "expected": wanted,
+                                 "args": args, "expected": (digest(wanted) if compare_first else wanted),
                                  "actual": actual if type(actual) in (bool, int) else "返回类型不符"})
+                if compare_first:
+                    failures[-1].update(reference_args=inputs[0], actual=digest(actual),
+                                        comparison="output_hash")
+                    if type(wanted) in (bool, int) and type(actual) in (bool, int):
+                        failures[-1].update(expected=wanted, actual=actual, comparison="value")
                 break
     status = "failed" if failures else "passed"
     if not failures and any(r["status"] != "passed" for r in reports):

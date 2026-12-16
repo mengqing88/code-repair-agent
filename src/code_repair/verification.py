@@ -1,11 +1,12 @@
 """Executable, operator-confirmed rules shared by all verification targets."""
 from __future__ import annotations
 
+import json
 import random
 from pathlib import PurePosixPath
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_serializer, model_validator
 
 from code_repair.contract_checks import PROPERTIES, oracle, property_cases, sample
 from code_repair.model_contracts import Contract, generate_object
@@ -40,6 +41,29 @@ class Target(BaseModel):
         return self
 
 
+class NeutralInsertion(BaseModel):
+    """An operator-confirmed list element that must not affect a function's return value."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    target_index: int = Field(ge=0, lt=8)
+    function: str = Field(pattern=r"^[a-zA-Z_]\w{0,79}$")
+    args: list[JsonValue] = Field(min_length=1, max_length=12)
+    argument_index: int = Field(ge=0, lt=12)
+    item: JsonValue
+
+    def inputs(self):
+        index = self.argument_index
+        if index >= len(self.args) or not isinstance(self.args[index], list):
+            raise ValueError("中性元素只能插入列表参数")
+        items = self.args[index]
+        batch = [self.args]
+        for pos in sorted({0, len(items) // 2, len(items)}):
+            args = self.args.copy()
+            args[index] = items[:pos] + [self.item] + items[pos:]
+            if args not in batch:
+                batch.append(args)
+        return batch
+
+
 class VerificationPlan(BaseModel):
     """The API caller supplies the contract. Repository text cannot enable a runner."""
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -53,9 +77,22 @@ class VerificationPlan(BaseModel):
     simplify: bool = True
     compile_typescript: bool = False
     node_tests: list[str] = Field(default_factory=list, max_length=8)
+    neutral_insertions: list[NeutralInsertion] = Field(default_factory=list, max_length=8)
+
+    @model_serializer(mode="wrap")
+    def serialize_plan(self, handler):
+        data = handler(self)
+        if not self.neutral_insertions:
+            data.pop("neutral_insertions", None)  # Preserve previously frozen contract digests.
+        return data
 
     @model_validator(mode="after")
     def valid(self):
+        for check in self.neutral_insertions:
+            if check.target_index >= len(self.targets):
+                raise ValueError("中性元素检查必须引用已授权的目标")
+            if len(json.dumps(check.inputs(), allow_nan=False)) > 8192:
+                raise ValueError("中性元素检查输入过大")
         if self.compile_typescript and not any(t.language == "typescript" for t in self.targets):
             raise ValueError("编译需要 TypeScript 入口")
         for name in self.node_tests:
@@ -94,10 +131,13 @@ def design_cases(state, plan, call):
         "less_equal 对应 equality，integer_range 对应 limits，折扣对应 rounding。"
         "返回 rule、boundary、focus、rationale。选择 near 对小数值和边界附近加密，"
         "或 wide 检查大跨度输入，解释选择，不生成脚本或具体答案。\n"
-        + plan.model_dump_json(exclude={"targets", "service"})
+        + plan.model_dump_json(exclude={"targets", "service", "neutral_insertions"})
     )
     with agent_turn(AgentRole.TEST_DESIGNER, state, node="test_design"):
-        return generate_object(prompt, call, Design, validate=validate, max_corrections=1, max_output_tokens=4096)
+        budget = state.get("remaining_budget") or {}
+        roomy = budget.get("tokens", 0) >= 65536 and budget.get("seconds", 0) >= 180
+        return generate_object(prompt, call, Design, validate=validate, max_corrections=1,
+                               max_output_tokens=8192 if roomy else 4096)
 
 
 def expected(plan, args):

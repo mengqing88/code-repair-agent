@@ -193,6 +193,15 @@ def matches_candidate(state, report, *, environment=None, baseline=None):
     if plan.rule == "ask_discount":
         plan.rule = state.get("confirmed_discount", "ask_discount")
     review = state.get("adversarial_review") or {}
+    if plan.neutral_insertions:
+        evidence = report.get("neutral_insertions", [])
+        if len(evidence) != len(plan.neutral_insertions) or any(
+            row.get("status") != "passed" or row.get("batch") != digest(check.inputs())
+            or row.get("patch_hash") != state.get("patch_hash")
+            or row.get("check") != digest(check.model_dump())
+            for row, check in zip(evidence, plan.neutral_insertions)
+        ):
+            return False
     return (report.get("contract") == digest(plan.model_dump())
             and (not review or report.get("review_digest") == digest(review.get("checks", [])))
             and report.get("version") == 2
@@ -209,12 +218,55 @@ def matches_candidate(state, report, *, environment=None, baseline=None):
             and all((report.get(key) or {}).get("status") == "passed" for key in ("regression", "independent")))
 
 
+def _insertion_checks(state, toolbox):
+    from code_repair.adversarial_review import checked_review_paths
+    from code_repair.resilience import trace
+    checked_review_paths(state, toolbox)
+    plan = VerificationPlan.model_validate(state["verification"])
+    deadline = monotonic() + min(60, state["remaining_budget"]["seconds"])
+    evidence = []
+    for check in plan.neutral_insertions:
+        target = plan.targets[check.target_index].model_copy(update={"function": check.function})
+        # The business function may have a different arity from the property adapter.
+        raw = plan.model_copy(update={"targets": [target], "rule": "json_roundtrip"})
+        row = check_batch(toolbox, toolbox.workspace_root, raw, check.inputs(), deadline, compare_first=True)
+        row.update(check=digest(check.model_dump()), patch_hash=state["patch_hash"])
+        evidence.append(row)
+        trace("validation.check", "recorded", details={"stage": "neutral_insertion",
+              "status": row["status"], "patch_hash": state["patch_hash"], "batch": row["batch"]})
+        if row["status"] == "passed":
+            continue
+        report = {"status": row["status"], "rule": plan.rule, "contract": digest(plan.model_dump()),
+                  "patch_hash": state["patch_hash"], "known_cases": state.get("known_cases", []),
+                  "neutral_insertions": evidence, "reason": "neutral_insertion"}
+        message = "业务入口的中性元素检查未能完成"
+        if row["failure"]:
+            message = "插入已确认的中性元素后，业务入口返回值发生变化"
+            identity = digest([report["contract"], row["check"], row["failure"]["args"]])
+            first = next((r for r in state.get("verification_history", [])
+                          if r.get("violation", {}).get("id") == identity), None)
+            report["violation"] = {"id": identity, "source": "regression", "expected_by": "neutral_insertion",
+                                   "first_patch": (first or report)["patch_hash"], "repeated": bool(first),
+                                   **row["failure"]}
+        return evidence, {"approved": False, "summary": message, "findings": [message],
+                          "checks": [], "patch_hash": state["patch_hash"], "joint": report}
+    return evidence, None
+
+
 def joint_review(state, toolbox, call=None, *, independent=True, seed_key=None):
     from code_repair.adversarial_review import review_patch, _probe_runner
     from code_repair.llm_client import ask_model_with_usage
     from code_repair.resilience import trace
     progress = {}
     state = {**state, "_review_progress": progress}
+    insertions = []
+    if (state.get("verification") or {}).get("neutral_insertions") and toolbox.checkpoint_revision:
+        started = monotonic()
+        insertions, rejection = _insertion_checks(state, toolbox)
+        if rejection:
+            return rejection
+        budget = state["remaining_budget"]
+        state["remaining_budget"] = {**budget, "seconds": max(0, budget["seconds"] - (monotonic() - started))}
     result = review_patch(state, toolbox, call) if call else review_patch(state, toolbox)
     if result["approved"] and progress.get("checks"):
         result["resume_checks"] = progress
@@ -255,6 +307,8 @@ def joint_review(state, toolbox, call=None, *, independent=True, seed_key=None):
         error.review_checkpoint = progress
         raise
     report["review_digest"] = digest(result.get("checks", []))
+    if insertions:
+        report["neutral_insertions"] = insertions
     report["probes"] = receipts
     trace("validation.check", "recorded", details={"stage": "joint", "patch_hash": state["patch_hash"],
           "status": report["status"], "contract": report["contract"],
