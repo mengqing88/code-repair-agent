@@ -149,7 +149,8 @@ def _compress_source_context(
     remaining_budget: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
     chunks = _source_chunks(sources, query)
-    ranked = sorted(chunks, key=lambda item: (-int(item["score"]), int(item["order"])))
+    from code_repair.source_retrieval import select_chunks
+    ranked = select_chunks(chunks, query, limit=2 + SOURCE_SUMMARY_MAX_CHUNKS)
     direct_ids: set[str] = set()
     direct_chars = 0
     for chunk in ranked:

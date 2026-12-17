@@ -1686,9 +1686,13 @@ class RepairToolbox:
                 error_info(error, operation="context.read_code")
                 # 外部路径不属于工具工作区时不读取，交给调用方明确配置工作区。
                 pass
+        graph = None
+        if not evidence and source_type in ("git_repository", "directory"):
+            from code_repair.source_retrieval import repository_context
+            graph, evidence = repository_context(self, state)
         experience = self.retrieve_experience_for_state(state) if include_experience else {
             "case_matches": [], "failure_matches": []}
-        return {"code_evidence": evidence, **experience}
+        return {"code_evidence": evidence, **({"repository_graph": graph} if graph else {}), **experience}
 
     def retrieve_experience_for_state(self, state: RepairState) -> dict[str, object]:
         from code_repair.llm_client import embedding_window

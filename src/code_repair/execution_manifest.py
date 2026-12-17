@@ -35,6 +35,7 @@ SETTING_NAMES = (
     "QDRANT_COLLECTION", "QDRANT_TIMEOUT_SECONDS", "CROSS_ENCODER_BACKEND",
     "CROSS_ENCODER_ONNX_PATH", "CROSS_ENCODER_PROVIDER", "CROSS_ENCODER_THREADS", "CROSS_ENCODER_CANDIDATES",
     "REPAIR_MMR_MODE", "REPAIR_CANDIDATES", "REPAIR_TEST_DESIGN", "REPAIR_FAST_MODEL",
+    "REPAIR_SOURCE_EMBEDDINGS", "REPAIR_FAST_PRICE_PER_1K_TOKENS", "CHAT_PROMPT_CACHE_KEY_ENABLED",
 )
 CREDENTIAL_NAMES = ("CHAT_API_KEY", "EMBEDDING_API_KEY", "API_KEY", "QDRANT_API_KEY", "REPAIR_COORDINATION_DB_URL")
 
@@ -91,6 +92,10 @@ def _settings_and_mcp():
     local = load_settings()
     effective = lambda name: (os.getenv(name) or local.get(name) or "").strip()
     values = {name: effective(name) for name in SETTING_NAMES}
+    for key in ("REPAIR_SOURCE_EMBEDDINGS", "CHAT_PROMPT_CACHE_KEY_ENABLED"):
+        values[key] = values[key].lower() or "false"
+        if values[key] not in ("true", "false"):
+            raise Fault("invalid_policy", f"{key} 仅支持 true 或 false", category="configuration")
     from code_repair.mmr import MODES
     values["REPAIR_CANDIDATES"] = values["REPAIR_CANDIDATES"] or "2"
     values["REPAIR_TEST_DESIGN"] = values["REPAIR_TEST_DESIGN"].lower() or "model"

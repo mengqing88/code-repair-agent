@@ -125,6 +125,8 @@ class Execution:
     max_cost: float | None = None
     prior_accounting: dict = field(default_factory=dict)
     receipts: list[dict] = field(default_factory=list)
+    fast_history: dict = field(default_factory=dict)
+    cache_scope: str = field(default_factory=lambda: uuid4().hex)
     request_meta: dict = field(default_factory=dict)
     expand_from: int = 0
     review_reserve: int = 0

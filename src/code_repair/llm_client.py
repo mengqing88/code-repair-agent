@@ -171,9 +171,20 @@ def _is_context_rejection(error):
 
 
 def _wire_request(request, settings):
-    if api_style(settings) != "chat_completions":
-        return request
-    return chat_request(request, schema_mode(settings), setting("CHAT_REASONING_EFFORT", settings))
+    style = api_style(settings)
+    wire = (chat_request(request, schema_mode(settings), setting("CHAT_REASONING_EFFORT", settings))
+            if style == "chat_completions" else request)
+    ctx = current()
+    if ctx and (setting("CHAT_PROMPT_CACHE_KEY_ENABLED", settings) or "").lower() == "true":
+        from code_repair.resilience import digest
+        # Scope a provider routing hint to this task and the actual static contract.
+        # Never store answers, source or tool observations under this key.
+        scope = ctx.task_id if ctx.task_id and ctx.task_id != "local" else ctx.cache_scope
+        key = digest([scope, style, request["model"], request.get("instructions"),
+                      request.get("tools"), request.get("text"), wire.get("reasoning_effort"),
+                      wire.get("response_format")])
+        wire = {**wire, "prompt_cache_key": key}
+    return wire
 
 
 def _send_context_request(client, request, settings, recovery, *, timeout=60.0, optional_tools=frozenset()):
@@ -192,6 +203,8 @@ def _send_context_request(client, request, settings, recovery, *, timeout=60.0, 
                 raise Fault("context_window_exceeded", "模型拒绝上下文后已无可安全压缩空间，停止重发相同请求",
                             category="validation", next_action="缩小输入或核对模型实际上下文容量")
         wire = _wire_request(prepared, settings)
+        if "prompt_cache_key" in wire:
+            trace("model.cache", "requested", details={"scope_digest": wire["prompt_cache_key"][:16]})
         trace("model.request", "prepared", input_data=wire, required=_trace_required(),
               details={"context_recovery": recovery["forced"], "api_style": api_style(settings)})
         request_remaining = deadline - time.monotonic()
@@ -263,6 +276,7 @@ class ModelCallResult:
     tool_calls: tuple[ModelToolCall, ...] = ()
     output_items: tuple[dict[str, object], ...] = ()
     offered_tools: tuple[str, ...] | None = None
+    fast_role: str | None = None
 
 
 def _read_setting(settings: dict[str, str | None], primary: str, fallback: str | None = None) -> str:
@@ -278,9 +292,17 @@ def _read_setting(settings: dict[str, str | None], primary: str, fallback: str |
     return ""
 
 
+class _FastSettings(dict):
+    """Isolate price reads, including environment overrides, for the selected model."""
+
+
 def _read_optional_rate(settings: dict[str, str | None], name: str) -> float | None:
     """读取可选的每千 Token 价格；未配置返回 None，配置非法则抛出 ValueError。"""
     # value：从环境变量或 .env 读取价格文字；环境变量优先，便于部署时覆盖本地配置。
+    if isinstance(settings, _FastSettings) and name.startswith("CHAT_"):
+        if name != "CHAT_PRICE_PER_1K_TOKENS":
+            return None
+        name = "REPAIR_FAST_PRICE_PER_1K_TOKENS"
     value = setting(name, settings)
     if value is None or not value.strip():
         return None
@@ -373,7 +395,7 @@ def _response_usage(response, settings):
         "usage_complete": usage_complete,
         "uncached_estimated_cost_yuan": uncached_cost,
         "estimated_cost_yuan": cost,
-        "cache_price_configured": bool(_read_setting(settings, "CHAT_CACHED_INPUT_PRICE_PER_1K_TOKENS")),
+        "cache_price_configured": _read_optional_rate(settings, "CHAT_CACHED_INPUT_PRICE_PER_1K_TOKENS") is not None,
     })
     return input_tokens, output_tokens, total_tokens, cost
 
@@ -580,15 +602,29 @@ def ask_model_with_usage(prompt: str | Sequence[Mapping[str, object]], env_path:
         return result
 
 
-def select_chat_model(settings, primary, schema):
-    # No inherited price table for a different model.
+def select_chat_model(settings, primary, schema, prompt=""):
+    """Only low-risk typed calls can use the secondary model. Never retry here."""
     fast = setting("REPAIR_FAST_MODEL", settings)
-    if (fast and (schema or {}).get("name") in {"ReviewCheck", "Design"}
-            and not any(setting(k, settings) for k in ("CHAT_PRICE_PER_1K_TOKENS",
-                "CHAT_INPUT_PRICE_PER_1K_TOKENS", "CHAT_OUTPUT_PRICE_PER_1K_TOKENS",
-                "CHAT_CACHED_INPUT_PRICE_PER_1K_TOKENS"))):
-        return fast
-    return primary
+    role = (schema or {}).get("name")
+    if not fast or fast == primary or role not in {"ReviewCheck", "Design"}:
+        return primary
+    ctx = current()
+    history = ctx.fast_history.get(role, {}) if ctx else {}
+    rate = _read_optional_rate(settings, "REPAIR_FAST_PRICE_PER_1K_TOKENS")
+    ordinary = [_estimate_cost_yuan(settings, 1000, 0), _estimate_cost_yuan(settings, 0, 1000)]
+    reason = "eligible"
+    if not isinstance(prompt, str) or len(prompt) > 12000 or (ctx and ctx.expand_from):
+        reason = "complex"
+    elif (rate is not None or any(x is not None for x in ordinary)) and (
+            rate is None or None in ordinary or rate >= min(ordinary)):
+        reason = "price"
+    elif history and history["accepted"] / history["calls"] < 0.8:
+        reason = "quality"
+    elif history and history["seconds"] / history["calls"] > min(ctx.remaining(), _chat_request_timeout(settings)) / 2:
+        reason = "latency"
+    trace("model.route", "selected", decision=reason, details={
+        "role": role, "tier": "fast" if reason == "eligible" else "primary", "history": dict(history)})
+    return fast if reason == "eligible" else primary
 
 
 def _ask_model_with_usage(prompt, env_path=None):
@@ -599,7 +635,12 @@ def _ask_model_with_usage(prompt, env_path=None):
 
     settings, api_key, base_url, model = _chat_configuration(env_path)
 
-    model = select_chat_model(settings, model, schema_context())
+    primary = model
+    model = select_chat_model(settings, primary, schema_context(), prompt)
+    fast_role = None
+    if primary != model:
+        settings = _FastSettings(settings)
+        fast_role = schema_context()["name"]
     _estimate_cost_yuan(settings, 0, 0)  # Reject invalid pricing before sending a billable request.
     request_timeout, request_window = _request_window(settings)
     request = _response_request(model, prompt, settings)
@@ -608,10 +649,18 @@ def _ask_model_with_usage(prompt, env_path=None):
         with OpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0) as client:
             return _send_context_request(client, request, settings, context_recovery, timeout=timeout)
 
-    response = call_with_retry("model.chat_completions" if api_style(settings) == "chat_completions" else "model.responses",
-                               send, classify=lambda e: _service_fault(e, "模型"),
-                               replay_safe=True, parameters={"model": model, "prompt": prompt}, endpoint=base_url,
-                               attempt_timeout=request_timeout, total_timeout=request_window)
+    ctx = current()
+    started = time.monotonic()
+    try:
+        response = call_with_retry("model.chat_completions" if api_style(settings) == "chat_completions" else "model.responses",
+                                   send, classify=lambda e: _service_fault(e, "模型"),
+                                   replay_safe=True, parameters={"model": model, "prompt": prompt}, endpoint=base_url,
+                                   attempt_timeout=request_timeout, total_timeout=request_window)
+    finally:
+        if ctx and fast_role:
+            row = ctx.fast_history.setdefault(fast_role, {"calls": 0, "accepted": 0, "seconds": 0.0})
+            row["calls"] += 1
+            row["seconds"] += time.monotonic() - started
     input_tokens, output_tokens, total_tokens, cost = _response_usage(response, settings)
     if getattr(response, "adapter_error", None):
         raise Fault(*response.adapter_error, category="protocol")
@@ -626,6 +675,7 @@ def _ask_model_with_usage(prompt, env_path=None):
         output_tokens=output_tokens,
         total_tokens=total_tokens,
         cost_yuan=cost,
+        fast_role=fast_role,
     )
 
 

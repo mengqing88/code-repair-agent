@@ -1934,7 +1934,8 @@ class RepairRunner:
                 paths = [p for p in sorted(workspace.rglob("*")) if is_code_path(p) and p.is_file()
                          and not any(part.startswith(".") or part in ("work", "node_modules", "__pycache__", "venv")
                                      for part in p.relative_to(workspace).parts)]
-                graph = index_workspace(toolbox, state, [p.relative_to(workspace).as_posix() for p in paths])
+                graph = result.get("repository_graph") or index_workspace(
+                    toolbox, state, [p.relative_to(workspace).as_posix() for p in paths])
                 result["repository_graph"] = graph
                 ranks = {name: i for i, name in enumerate(graph["paths"])}
                 for path in sorted(paths, key=lambda p: ranks.get(p.relative_to(workspace).as_posix(), 1000)):

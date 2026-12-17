@@ -427,6 +427,10 @@ def generate_object(prompt, call, contract, *, validate=None, max_corrections=10
             # Error fields do not echo invalid raw values; original task remains the source of truth.
             prompt = original + "\n服务端校验未通过。保持原任务不变，修正以下错误后重新返回完整 JSON：\n" + json.dumps(issues, ensure_ascii=False)
             continue
+        # A completed transport alone is not a validated structured answer.
+        role = getattr(response, "fast_role", None)
+        if ctx and role == contract.__name__ and role in ctx.fast_history:
+            ctx.fast_history[role]["accepted"] += 1
         return data, {
             "token_usage": {
                 "input_tokens": input_tokens,
